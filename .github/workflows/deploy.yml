@@ -6,6 +6,22 @@ on:
   workflow_dispatch:
 
 jobs:
+      - name: Comprova els secrets
+        env:
+          PGHOST: ${{ secrets.PGHOST }}
+          PGDATABASE: ${{ secrets.PGDATABASE }}
+          PGUSER: ${{ secrets.PGUSER }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+          MSAPP_SALT: ${{ secrets.MSAPP_SALT }}
+        run: |
+          for v in PGHOST PGDATABASE PGUSER PGPASSWORD MSAPP_SALT; do
+            if [ -z "${!v}" ]; then
+              echo "FALTA: $v"
+              exit 1
+            else
+              echo "OK: $v"
+            fi
+          done
   deploy:
     runs-on: ubuntu-latest
     steps:
