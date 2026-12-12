@@ -38,9 +38,7 @@ TODAY <- function() as.Date(format(Sys.time(), tz = Sys.getenv("MSAPP_TZ", "Euro
 
 # 1. Base de dades (PostgreSQL) 
 
-
 variables_db <- c("PGHOST", "PGDATABASE", "PGUSER", "PGPASSWORD")
-
 
 variables_faltants <- variables_db[
   !nzchar(Sys.getenv(variables_db))
@@ -52,12 +50,6 @@ if (length(variables_faltants) > 0) {
     paste(variables_faltants, collapse = ", ")
   )
 }
-
-
-# Creem el pool de connexions per poder reutilitzar les connexions
-# amb la base de dades sense haver-ne d'obrir una de nova cada vegada.
-
-
 
 con <- pool::dbPool(
   drv = RPostgres::Postgres(),
@@ -72,41 +64,28 @@ con <- pool::dbPool(
   maxSize = 5
 )
 
-
-# Quan s'aturi l'aplicació, tanquem les connexions obertes.
-
 onStop(function() {
   pool::poolClose(con)
 })
 
 # CREACIÓ DE LES TAULES
 
-# Cada usuari té un compte amb les seves dades d'accés,
-# el seu rol i la informació necessària per gestionar el compte.
-
-
-
 dbExecute(con, "
-  CREATE TABLE IF NOT EXISTS users (
-    id SERIAL PRIMARY KEY,
-    username TEXT UNIQUE,
-    email TEXT UNIQUE,
-    nom TEXT,
-    pw TEXT,
-    role TEXT,
-    colegiat TEXT,
-    terms_at TEXT,
-    share_stats INTEGER DEFAULT 0,
-    reset_hash TEXT,
-    reset_expires DOUBLE PRECISION,
-    reset_tries INTEGER DEFAULT 0
-  )
-")
-
-
-
-# Aquesta taula guarda la informació del perfil de cada usuari,
-# incloent-hi dades personals, geogràfiques i clíniques.
+          CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username TEXT UNIQUE,
+            email TEXT UNIQUE,
+            nom TEXT,
+            pw TEXT,
+            role TEXT,
+            colegiat TEXT,
+            terms_at TEXT,
+            share_stats INTEGER DEFAULT 0,
+            reset_hash TEXT,
+            reset_expires DOUBLE PRECISION,
+            reset_tries INTEGER DEFAULT 0
+          )
+          ")
 
 dbExecute(con, "
           CREATE TABLE IF NOT EXISTS profile (
@@ -126,10 +105,6 @@ dbExecute(con, "
             sanitari_id INTEGER
           )
           ")
-
-
-# Aquí guardem el seguiment diari de cada usuari:
-# descans, estrès, activitat física, símptomes i dades ambientals.
 
 dbExecute(con, "
           CREATE TABLE IF NOT EXISTS daily (
@@ -152,10 +127,6 @@ dbExecute(con, "
           )
           ")
 
-
-# En aquesta taula guardem les prediccions generades pel model
-# i els valors que l'usuari acaba reportant.
-
 dbExecute(con, "
           CREATE TABLE IF NOT EXISTS forecasts (
             user_id INTEGER,
@@ -170,10 +141,6 @@ dbExecute(con, "
           )
           ")
 
-
-# Aquesta taula permet guardar notes escrites pels professionals
-# o altres usuaris autoritzats sobre els pacients.
-
 dbExecute(con, "
           CREATE TABLE IF NOT EXISTS notes (
             id SERIAL PRIMARY KEY,
@@ -184,10 +151,6 @@ dbExecute(con, "
             visible INTEGER DEFAULT 1
           )
           ")
-
-
-# Aquí es registren les despeses de cada usuari,
-# amb la seva categoria, quantitat i possibles comentaris.
 
 dbExecute(con, "
           CREATE TABLE IF NOT EXISTS expenses (
@@ -200,10 +163,6 @@ dbExecute(con, "
           )
           ")
 
-
-# Finalment, guardem la informació relacionada amb el model
-# predictiu de cada usuari.
-
 dbExecute(con, "
           CREATE TABLE IF NOT EXISTS model (
             user_id INTEGER PRIMARY KEY,
@@ -213,25 +172,16 @@ dbExecute(con, "
           )
           ")
 
-
-
 # ADAPTAR LES CONSULTES AL FORMAT DE POSTGRESQL
 
-# A les consultes utilitzarem ? per indicar on van els valors.
-# Aquesta funció els transforma en els paràmetres que necessita
-# PostgreSQL: $1, $2, $3, etc.
-
 .pg <- function(sql) {
-
-  # Comptem quants interrogants hi ha a la consulta.
   n <- lengths(
     regmatches(
       sql,
       gregexpr("?", sql, fixed = TRUE)
     )
   )
-
-  # Substituïm cada interrogant pel número corresponent.
+  
   for (i in seq_len(n)) {
     sql <- sub(
       "?",
@@ -240,26 +190,15 @@ dbExecute(con, "
       fixed = TRUE
     )
   }
-
+  
   return(sql)
 }
 
 # 4. FUNCIÓ PER CONSULTAR INFORMACIÓ
 
-
-# Utilitzarem q() quan vulguem recuperar dades de la base de dades.
-# Els valors es passen per separat per evitar haver-los d'afegir
-# directament dins de la consulta SQL.
-
 q <- function(sql, ...) {
-
-  # Guardem els valors que volem passar a la consulta.
   params <- list(...)
-
-  # Si hi ha paràmetres, adaptem la consulta a PostgreSQL
-  # i l'executem amb aquests valors.
   if (length(params) > 0) {
-
     return(
       dbGetQuery(
         con,
@@ -267,33 +206,18 @@ q <- function(sql, ...) {
         params = params
       )
     )
-
   } else {
-
-    # Si no hi ha paràmetres, executem directament la consulta.
     return(
       dbGetQuery(con, sql)
     )
   }
 }
 
-
-
 # FUNCIÓ PER MODIFICAR INFORMACIÓ
 
-
-# Quan vulguem inserir, actualitzar o eliminar dades,
-# utilitzarem ex() en lloc de q().
-
 ex <- function(sql, ...) {
-
-  # Recollim els valors que s'han de passar a la consulta.
   params <- list(...)
-
-  # Si hi ha valors, adaptem els interrogants al format
-  # de PostgreSQL abans d'executar la instrucció.
   if (length(params) > 0) {
-
     return(
       dbExecute(
         con,
@@ -301,609 +225,128 @@ ex <- function(sql, ...) {
         params = params
       )
     )
-
   } else {
-
-    # Si no cal passar cap valor, executem directament la consulta.
     return(
       dbExecute(con, sql)
     )
   }
 }
 
-
-
-# ============================================================
-# MODEL PREDICTIU DE MALESTAR DIARI
-# Regressió lineal bayesiana
-#
-# Objectiu:
-# Predir el nivell de malestar d'un usuari (escala 0-10)
-# a partir de les seves dades personals i ambientals.
-#
-# El model aprèn progressivament quan rep nous registres
-# del malestar real comunicat per l'usuari.
-# ============================================================
-
-
-# ------------------------------------------------------------
-# 1. DEFINICIÓ DE LES VARIABLES DEL MODEL
-# ------------------------------------------------------------
-
-# Variables que utilitza el model per calcular el malestar.
-# Cada variable té associat un coeficient matemàtic.
-
-variables_model <- c(
-  "Intercepció",
-  "Son (h vs 7,5)",
-  "Estrès (0-10)",
-  "Activitat (vs 30 min)",
-  "Tabac (per 10 cigarretes)",
-  "Refredat (per nivell)",
-  "Febre (per °C > 37)",
-  "Infecció (per nivell)",
-  "Canvi de localitat",
-  "Calor (> 24 °C)",
-  "Humitat (vs 50 %)",
-  "PM2.5 (per 10 µg/m³ > 10)"
-)
-
-
-# ------------------------------------------------------------
-# 2. CONFIGURACIÓ INICIAL DEL MODEL
-# ------------------------------------------------------------
-
-# Coeficients inicials orientatius.
-# Els valors positius augmenten la predicció.
-# Els valors negatius la redueixen.
-
-coeficients_inicials <- c(
-  3.0,    # Intercepció
-  -0.5,   # Son
-  0.35,   # Estrès
-  -0.4,   # Activitat física
-  0.5,    # Tabac
-  0.4,    # Refredat
-  1.0,    # Febre
-  0.7,    # Infecció
-  0.3,    # Canvi de localitat
-  0.6,    # Calor
-  0.2,    # Humitat
-  0.15    # Contaminació PM2.5
-)
-
-# Si existeix un fitxer amb coeficients nous,
-# el model utilitza aquests valors en lloc dels inicials.
-
+# ---------- 2. Model: regressió lineal bayesiana ---------------------
+FEATS <- c("Intercepció", "Son (h vs 7,5)", "Estrès (0-10)", "Activitat (vs 30 min)",
+           "Tabac (per 10 cigarretes)", "Refredat (per nivell)", "Febre (per °C > 37)",
+           "Infecció (per nivell)", "Canvi de localitat", "Calor (> 24 °C)",
+           "Humitat (vs 50 %)", "PM2.5 (per 10 µg/m³ > 10)")
+BETA0 <- c(3.0, -0.5, 0.35, -0.4, 0.5, 0.4, 1.0, 0.7, 0.3, 0.6, 0.2, 0.15)
 if (file.exists("prior_betas.csv")) {
-
-  dades_coeficients <- read.csv(
-    "prior_betas.csv",
-    stringsAsFactors = FALSE
-  )
-
-  if (all(variables_model %in% dades_coeficients$feature)) {
-
-    coeficients_inicials <- dades_coeficients$beta[
-      match(variables_model, dades_coeficients$feature)
-    ]
-
-  }
+  pb <- read.csv("prior_betas.csv", stringsAsFactors = FALSE)
+  if (all(FEATS %in% pb$feature)) BETA0 <- pb$beta[match(FEATS, pb$feature)]
 }
 
-
-# Paràmetres estadístics del model.
-
-precisio_inicial <- 4
-
-variancia_errors <- 1.5
-
-pes_model_global <- 0.2
-
-
-# ------------------------------------------------------------
-# 3. PREPARACIÓ DE LES DADES PERSONALS I AMBIENTALS
-# ------------------------------------------------------------
-
-# Aquesta funció transforma les respostes de l'usuari
-# en valors numèrics que el model pot interpretar.
-
-crear_variables_usuari <- function(
-    hores_son,
-    nivell_estres,
-    minuts_activitat,
-    nombre_cigarretes,
-    nivell_refredat,
-    temperatura_febre,
-    nivell_infeccio,
-    ha_canviat_localitat,
-    temperatura_ambient,
-    humitat_ambient,
-    contaminacio_pm25,
-    sensibilitat_calor = 0
-) {
-
-  # Les persones sensibles a la calor tenen un factor
-  # de sensibilitat diferent dins del model.
-
-  factor_calor <- if (isTRUE(as.logical(sensibilitat_calor))) {
-    1.5
-  } else {
-    0.5
-  }
-
-  # Transformació de totes les variables.
-  # Els valors de referència es mantenen iguals
-  # que en la versió original.
-
-  variables_usuari <- c(
-
-    1,
-
-    hores_son - 7.5,
-
-    nivell_estres,
-
-    (minuts_activitat - 30) / 30,
-
-    min(nombre_cigarretes, 40) / 10,
-
-    nivell_refredat,
-
-    max((temperatura_febre %||% 37) - 37, 0),
-
-    nivell_infeccio,
-
-    as.numeric(ha_canviat_localitat),
-
-    max(temperatura_ambient - 24, 0) / 5 * factor_calor,
-
-    (humitat_ambient - 50) / 20,
-
-    max(contaminacio_pm25 - 10, 0) / 10
-
-  )
-
-  return(variables_usuari)
+claus <- c("intercept", "son", "estres", "activitat", "tabac", "refredat",
+           "febre", "infeccio", "canvi_loc", "calor", "humitat", "pm25")
+if (dbExistsTable(con, "prior_betas")) {
+  pb <- dbGetQuery(con, "SELECT key, beta FROM prior_betas")
+  if (all(claus %in% pb$key)) BETA0 <- pb$beta[match(claus, pb$key)]
 }
 
+P0       <- 4     # precisió del prior (1/0.5^2)
+SIGMA2   <- 1.5   # variància de soroll de l'observació
+W_GLOBAL <- 0.2   # pes del model global (només usuaris que han acceptat compartir)
 
-# ------------------------------------------------------------
-# 4. IDENTIFICACIÓ DE SÍMPTOMES I MALALTIES
-# ------------------------------------------------------------
-
-# Aquesta funció interpreta les opcions seleccionades
-# per l'usuari a l'aplicació.
-
-obtenir_dades_malaltia <- function(
-    simptomes_seleccionats,
-    intensitat_refredat,
-    temperatura_febre,
-    intensitat_infeccio
-) {
-
-  dades_malaltia <- list(
-
-    refredat = if ("Refredat" %in% simptomes_seleccionats) {
-      as.numeric(intensitat_refredat %||% 1)
-    } else {
-      0
-    },
-
-    febre = if ("Febre" %in% simptomes_seleccionats) {
-      as.numeric(temperatura_febre %||% 38)
-    } else {
-      NA_real_
-    },
-
-    infeccio = if ("Infeccio" %in% simptomes_seleccionats) {
-      as.numeric(intensitat_infeccio %||% 1)
-    } else {
-      0
-    }
-
-  )
-
-  return(dades_malaltia)
+make_x <- function(son, estres, activitat, cigarretes, refredat, febre_temp, infeccio,
+                   canvi_loc, temp, humitat, pm25, sens_calor = 0) {
+  mult <- if (isTRUE(as.logical(sens_calor))) 1.5 else 0.5   # fenomen d'Uhthoff
+  c(1, son - 7.5, estres, (activitat - 30) / 30, min(cigarretes, 40) / 10,
+    refredat, max((febre_temp %||% 37) - 37, 0), infeccio,
+    as.numeric(canvi_loc), max(temp - 24, 0) / 5 * mult, (humitat - 50) / 20,
+    max(pm25 - 10, 0) / 10)
 }
 
+# Malaltia recent a partir de la selecció múltiple + intensitats
+inf_vals <- function(sel, ref, feb, inf) list(
+  refredat = if ("Refredat" %in% sel) as.numeric(ref %||% 1) else 0,
+  febre    = if ("Febre" %in% sel) as.numeric(feb %||% 38) else NA_real_,
+  infeccio = if ("Infeccio" %in% sel) as.numeric(inf %||% 1) else 0)
 
-# ------------------------------------------------------------
-# 5. CÀLCUL DELS COEFICIENTS GLOBALS
-# ------------------------------------------------------------
-
-# Aquesta funció consulta els models dels usuaris
-# que han acceptat compartir estadístiques.
-#
-# Només es tenen en compte els usuaris amb un mínim
-# de set observacions registrades.
-
-calcular_coeficients_globals <- function(sexe = NA) {
-
-  usuaris_compartits <- dbGetQuery(
-    con,
-    "SELECT model.m AS coeficients,
-profile.sexe AS sexe
-FROM model
+prior_mean <- function(sexe = NA) {
+  g <- dbGetQuery(con, "SELECT model.m AS m, profile.sexe AS sexe FROM model
 JOIN users ON users.id = model.user_id
 LEFT JOIN profile ON profile.user_id = users.id
-WHERE users.share_stats = 1
-AND model.n >= 7"
-  )
-
-  # Si no hi ha prou informació compartida,
-  # es mantenen els coeficients inicials.
-
-  if (nrow(usuaris_compartits) == 0) {
-    return(coeficients_inicials)
-  }
-
-  # Recuperem els coeficients de cada usuari.
-
-  models_usuaris <- do.call(
-    rbind,
-    lapply(
-      usuaris_compartits$coeficients,
-      fromJSON
-    )
-  )
-
-  # Calculem la mitjana dels coeficients.
-
-  mitjana_global <- colMeans(models_usuaris)
-
-  # Si hi ha almenys tres usuaris d'un mateix sexe,
-  # es calcula una intercepció específica per al grup.
-
-  if (!is.na(sexe) &&
-      sum(usuaris_compartits$sexe == sexe, na.rm = TRUE) >= 3) {
-
-    usuaris_grup <- which(usuaris_compartits$sexe == sexe)
-
-    mitjana_global[1] <- mean(
-      models_usuaris[usuaris_grup, 1]
-    )
-  }
-
-  # Combinem els coeficients inicials i els globals.
-
-  coeficients_combinats <-
-    (1 - pes_model_global) * coeficients_inicials +
-    pes_model_global * mitjana_global
-
-  return(coeficients_combinats)
+WHERE users.share_stats = 1 AND model.n >= 7")
+  if (nrow(g) == 0) return(BETA0)
+  M  <- do.call(rbind, lapply(g$m, fromJSON))
+  gm <- colMeans(M)
+  if (!is.na(sexe) && sum(g$sexe == sexe, na.rm = TRUE) >= 3)   # intercepció específica per sexe biològic
+    gm[1] <- mean(M[which(g$sexe == sexe), 1])
+  (1 - W_GLOBAL) * BETA0 + W_GLOBAL * gm
 }
 
-
-# ------------------------------------------------------------
-# 6. RECUPERACIÓ O CREACIÓ DEL MODEL INDIVIDUAL
-# ------------------------------------------------------------
-
-# Cada usuari té el seu propi model.
-#
-# Si encara no existeix, es crea a partir dels
-# coeficients inicials i de la informació global.
-
-obtenir_model_usuari <- function(id_usuari) {
-
-  model_guardat <- q(
-    "SELECT * FROM model WHERE user_id = ?",
-    id_usuari
-  )
-
-  # Cas 1: l'usuari encara no té cap model.
-
-  if (nrow(model_guardat) == 0) {
-
-    sexe_usuari <- q(
-      "SELECT sexe FROM profile WHERE user_id = ?",
-      id_usuari
-    )$sexe
-
-    sexe_usuari <- if (length(sexe_usuari)) {
-      sexe_usuari[1]
-    } else {
-      NA
-    }
-
-    return(
-      list(
-        mitjana = calcular_coeficients_globals(sexe_usuari),
-        precisio = diag(
-          precisio_inicial,
-          length(coeficients_inicials)
-        ),
-        nombre_observacions = 0L
-      )
-    )
+get_model <- function(uid) {
+  r <- q("SELECT * FROM model WHERE user_id = ?", uid)
+  if (nrow(r) == 0) {
+    sx <- q("SELECT sexe FROM profile WHERE user_id = ?", uid)$sexe
+    return(list(m = prior_mean(if (length(sx)) sx else NA), P = diag(P0, length(BETA0)), n = 0L))
   }
-
-  # Cas 2: recuperem el model que ja existeix.
-
-  return(
-    list(
-      mitjana = fromJSON(model_guardat$m),
-      precisio = matrix(
-        fromJSON(model_guardat$prec),
-        nrow = length(coeficients_inicials)
-      ),
-      nombre_observacions = model_guardat$n
-    )
-  )
+  list(m = fromJSON(r$m), P = matrix(fromJSON(r$prec), length(BETA0)), n = r$n)
 }
 
-
-# ------------------------------------------------------------
-# 7. ACTUALITZACIÓ DEL MODEL AMB NOVES OBSERVACIONS
-# ------------------------------------------------------------
-
-# Aquesta funció és la responsable de l'aprenentatge.
-#
-# Rep les variables del dia i el malestar real reportat.
-# Amb aquesta informació actualitza els coeficients
-# mitjançant regressió lineal bayesiana.
-
-actualitzar_model_usuari <- function(
-    id_usuari,
-    variables_usuari,
-    malestar_real
-) {
-
-  # Recuperem el model actual.
-
-  model_actual <- obtenir_model_usuari(id_usuari)
-
-  # Actualitzem la precisió dels coeficients.
-
-  nova_precisio <-
-    model_actual$precisio +
-    tcrossprod(variables_usuari) / variancia_errors
-
-  # Calculem els nous coeficients.
-
-  nous_coeficients <- solve(
-    nova_precisio,
-
-    model_actual$precisio %*% model_actual$mitjana +
-      variables_usuari * malestar_real / variancia_errors
-  )
-
-  # Guardem els resultats a la base de dades.
-
-  ex(
-    "INSERT INTO model (user_id, m, prec, n)
-VALUES (?, ?, ?, ?)
-ON CONFLICT (user_id)
-DO UPDATE SET
-m = EXCLUDED.m,
-prec = EXCLUDED.prec,
-n = EXCLUDED.n",
-
-    id_usuari,
-
-    as.character(
-      toJSON(as.numeric(nous_coeficients), digits = NA)
-    ),
-
-    as.character(
-      toJSON(as.numeric(nova_precisio), digits = NA)
-    ),
-
-    model_actual$nombre_observacions + 1L
-  )
+update_model <- function(uid, x, y) {
+  mod <- get_model(uid)
+  P1 <- mod$P + tcrossprod(x) / SIGMA2
+  m1 <- solve(P1, mod$P %*% mod$m + x * y / SIGMA2)
+  ex("INSERT INTO model (user_id, m, prec, n) VALUES (?,?,?,?)
+ON CONFLICT (user_id) DO UPDATE SET m = EXCLUDED.m, prec = EXCLUDED.prec, n = EXCLUDED.n", uid,
+     as.character(toJSON(as.numeric(m1), digits = NA)),
+     as.character(toJSON(as.numeric(P1), digits = NA)), mod$n + 1L)
 }
 
-
-# ------------------------------------------------------------
-# 8. PREDICCIÓ DEL NIVELL DE MALESTAR
-# ------------------------------------------------------------
-
-# Aquesta funció calcula el malestar esperat
-# a partir del model individual i de les dades del dia.
-
-predir_malestar <- function(model, variables_usuari) {
-
-  # Predicció mitjana.
-
-  malestar_prediccio <- sum(
-    model$mitjana * variables_usuari
-  )
-
-  # Càlcul de la incertesa de la predicció.
-
-  variancia_prediccio <-
-    variancia_errors +
-    as.numeric(
-      t(variables_usuari) %*%
-        solve(model$precisio, variables_usuari)
-    )
-
-  desviacio_estandard <- sqrt(variancia_prediccio)
-
-  # El resultat sempre ha d'estar entre 0 i 10.
-
-  malestar_prediccio <- min(
-    max(malestar_prediccio, 0),
-    10
-  )
-
-  return(
-    list(
-      malestar = malestar_prediccio,
-      incertesa = desviacio_estandard
-    )
-  )
+predict_mod <- function(mod, x) {
+  mu <- sum(mod$m * x)
+  v  <- SIGMA2 + as.numeric(t(x) %*% solve(mod$P, x))
+  list(mu = min(max(mu, 0), 10), sd = sqrt(v))
 }
 
-
-# ------------------------------------------------------------
-# 9. ANÀLISI DELS ERRORS DE PREDICCIONS ANTERIORS
-# ------------------------------------------------------------
-
-# Aquesta funció compara les prediccions anteriors
-# amb els valors reals comunicats pels usuaris.
-#
-# Només utilitza les últimes 30 prediccions disponibles.
-
-calcular_calibratge <- function(id_usuari) {
-
-  historial <- q(
-    "SELECT pred_raw, reportat, rating, direccio
-FROM forecasts
-WHERE user_id = ?
-  AND reportat IS NOT NULL
-ORDER BY target_date DESC
-LIMIT 30",
-    id_usuari
-  )
-
-  nombre_registres <- nrow(historial)
-
-  # Si no hi ha historial, no podem calcular errors.
-
-  if (nombre_registres == 0) {
-
-    return(
-      list(
-        biaix = 0,
-        error_rmse = NA_real_,
-        error_mae = NA_real_,
-        valoracio = NA_real_,
-        nombre_registres = 0
-      )
-    )
-  }
-
-  # Diferència entre el valor real i la predicció.
-
-  errors <- historial$reportat - historial$pred_raw
-
-  # Les dades més recents tenen més pes.
-
-  pesos <- 0.9^(seq_len(nombre_registres) - 1)
-
-  # Calculem el biaix amb una correcció
-  # per evitar ajustos excessius amb poques dades.
-
-  biaix <- sum(pesos * errors) / (sum(pesos) + 3)
-
-  # Error quadràtic mitjà.
-
-  error_rmse <- sqrt(mean(errors^2))
-
-  # Error absolut mitjà.
-
-  error_mae <- mean(abs(errors))
-
-  # Valoració mitjana, si existeix.
-
-  valoracio <- if (any(!is.na(historial$rating))) {
-    mean(historial$rating, na.rm = TRUE)
-  } else {
-    NA_real_
-  }
-
-  return(
-    list(
-      biaix = biaix,
-      error_rmse = error_rmse,
-      error_mae = error_mae,
-      valoracio = valoracio,
-      nombre_registres = nombre_registres
-    )
-  )
+# Calibratge de les prediccions "de demà" amb el que l'usuari va reportar després
+calib_info <- function(uid) {
+  f <- q("SELECT pred_raw, reportat, rating, direccio FROM forecasts
+WHERE user_id = ? AND reportat IS NOT NULL ORDER BY target_date DESC LIMIT 30", uid)
+  n <- nrow(f)
+  if (n == 0) return(list(bias = 0, rmse = NA_real_, mae = NA_real_, rating = NA_real_, n = 0))
+  r <- f$reportat - f$pred_raw
+  w <- 0.9^(seq_len(n) - 1)                         # més pes als dies recents
+  list(bias = sum(w * r) / (sum(w) + 3),            # contracció cap a 0 amb poques dades
+       rmse = sqrt(mean(r^2)), mae = mean(abs(r)),
+       rating = if (any(!is.na(f$rating))) mean(f$rating, na.rm = TRUE) else NA_real_, n = n)
 }
 
-
-# ------------------------------------------------------------
-# 10. PREDICCIÓ FINAL PER A L'ENDEMÀ
-# ------------------------------------------------------------
-
-# Aquesta és la funció principal que utilitza l'aplicació.
-#
-# Combina:
-# - El model individual.
-# - Les dades planificades per a l'endemà.
-# - Els errors de prediccions anteriors.
-#
-# Retorna el malestar estimat i la seva incertesa.
-
-predir_malestar_dema <- function(
-    id_usuari,
-    variables_dema
-) {
-
-  # Recuperem el model de l'usuari.
-
-  model_usuari <- obtenir_model_usuari(id_usuari)
-
-  # Calculem la predicció inicial.
-
-  prediccio_inicial <- predir_malestar(
-    model_usuari,
-    variables_dema
-  )
-
-  # Analitzem els errors anteriors.
-
-  calibratge <- calcular_calibratge(id_usuari)
-
-  # Corregim la predicció segons el biaix històric.
-
-  malestar_ajustat <- min(
-    max(
-      prediccio_inicial$malestar + calibratge$biaix,
-      0
-    ),
-    10
-  )
-
-  # Ajustem la incertesa.
-  #
-  # Amb cinc o més registres, utilitzem com a mínim
-  # l'error RMSE observat.
-  #
-  # Amb menys registres, augmentem la incertesa un 15 %.
-
-  incertesa_ajustada <- if (
-    calibratge$nombre_registres >= 5
-  ) {
-
-    max(
-      prediccio_inicial$incertesa,
-      calibratge$error_rmse
-    )
-
-  } else {
-
-    prediccio_inicial$incertesa * 1.15
-
-  }
-
-  # Retornem tots els resultats necessaris.
-
-  return(
-    list(
-      malestar_predir = malestar_ajustat,
-      incertesa = incertesa_ajustada,
-      prediccio_original = prediccio_inicial$malestar,
-      calibratge = calibratge
-    )
-  )
+forecast_for <- function(uid, x) {
+  pr <- predict_mod(get_model(uid), x)
+  ci <- calib_info(uid)
+  mu <- min(max(pr$mu + ci$bias, 0), 10)
+  sd <- if (ci$n >= 5) max(pr$sd, ci$rmse) else pr$sd * 1.15  # les entrades de demà són planificades
+  list(mu = mu, sd = sd, raw = pr$mu, ci = ci)
 }
 
+# ============================================================
+# 3. DADES AMBIENTALS (OPEN-METEO)
+# ============================================================
 
-# ------------------------------------------------------------
-# 3.1. Buscar les coordenades d'una localitat
-# ------------------------------------------------------------
-
-# A partir del nom d'una ciutat, obtenim la seva latitud
-# i longitud utilitzant el servei de geolocalització d'Open-Meteo.
+num <- function(valors) {
+  vapply(
+    valors,
+    function(valor) {
+      if (is.null(valor)) {
+        return(NA_real_)
+      }
+      as.numeric(valor)
+    },
+    numeric(1)
+  )
+}
 
 geocode <- function(city) {
-
   tryCatch({
-
     resposta <- request(
       "https://geocoding-api.open-meteo.com/v1/search"
     ) |>
@@ -915,38 +358,18 @@ geocode <- function(city) {
       req_timeout(8) |>
       req_perform() |>
       resp_body_json()
-
-    # Retornem les coordenades de la primera localitat trobada.
-
+    
     list(
       lat = resposta$results[[1]]$latitude,
       lon = resposta$results[[1]]$longitude
     )
-
   }, error = function(e) {
-
-    # Si no podem trobar la localitat o falla la petició,
-    # retornem NULL.
-
     return(NULL)
   })
 }
 
-
-# ------------------------------------------------------------
-# 3.2. Obtenir les condicions ambientals actuals
-# ------------------------------------------------------------
-
-# Aquesta funció consulta Open-Meteo per obtenir la temperatura,
-# la humitat, la pressió atmosfèrica i la concentració de PM2.5
-# d'una ubicació determinada.
-
 fetch_env <- function(lat, lon) {
-
   tryCatch({
-
-    # Primer obtenim les dades meteorològiques actuals.
-
     resposta_meteo <- request(
       "https://api.open-meteo.com/v1/forecast"
     ) |>
@@ -958,13 +381,8 @@ fetch_env <- function(lat, lon) {
       req_timeout(8) |>
       req_perform() |>
       resp_body_json()
-
-
-    # Després consultem la qualitat de l'aire per obtenir
-    # la concentració actual de partícules PM2.5.
-
+    
     resposta_aire <- tryCatch({
-
       request(
         "https://air-quality-api.open-meteo.com/v1/air-quality"
       ) |>
@@ -976,51 +394,23 @@ fetch_env <- function(lat, lon) {
         req_timeout(8) |>
         req_perform() |>
         resp_body_json()
-
     }, error = function(e) NULL)
-
-
-    # Agrupem totes les dades en una única llista.
-    # Si no tenim informació sobre les PM2.5, guardem NA.
-
+    
     list(
       temp = resposta_meteo$current$temperature_2m,
       hum = resposta_meteo$current$relative_humidity_2m,
       pres = resposta_meteo$current$surface_pressure,
       pm25 = resposta_aire$current$pm2_5 %||% NA_real_
     )
-
   }, error = function(e) {
-
-    # Si falla la consulta meteorològica principal,
-    # no podem completar el registre i retornem NULL.
-
     return(NULL)
   })
 }
 
-
-# ------------------------------------------------------------
-# 3.3. Obtenir les dades ambientals de demà
-# ------------------------------------------------------------
-
-# Aquesta funció consulta la previsió horària del dia següent
-# i calcula un resum de les condicions ambientals esperades.
-
 fetch_env_tomorrow <- function(lat, lon) {
-
   tryCatch({
-
-    # Calculem la data de demà per poder seleccionar
-    # les hores que corresponen a aquell dia.
-
     dia_dema <- as.character(TODAY() + 1)
-
-
-    # Demanem la previsió horària de temperatura i humitat.
-    # Es consulten tres dies per assegurar que tenim
-    # les dades del dia que ens interessa.
-
+    
     resposta_meteo <- request(
       "https://api.open-meteo.com/v1/forecast"
     ) |>
@@ -1034,34 +424,22 @@ fetch_env_tomorrow <- function(lat, lon) {
       req_timeout(8) |>
       req_perform() |>
       resp_body_json()
-
-
-    # Identifiquem quines observacions corresponen a demà.
-
+    
     hores_dema <- substr(
       unlist(resposta_meteo$hourly$time),
       1,
       10
     ) == dia_dema
-
-
-    # Convertim les dades en valors numèrics i seleccionem
-    # únicament les hores del dia següent.
-
+    
     temperatures <- num(
       resposta_meteo$hourly$temperature_2m
     )[hores_dema]
-
+    
     humitats <- num(
       resposta_meteo$hourly$relative_humidity_2m
     )[hores_dema]
-
-
-    # També consultem la previsió horària de qualitat de l'aire
-    # per obtenir les concentracions de PM2.5.
-
+    
     resposta_aire <- tryCatch({
-
       request(
         "https://air-quality-api.open-meteo.com/v1/air-quality"
       ) |>
@@ -1075,502 +453,193 @@ fetch_env_tomorrow <- function(lat, lon) {
         req_timeout(8) |>
         req_perform() |>
         resp_body_json()
-
     }, error = function(e) NULL)
-
-
-    # Calculem la mitjana de PM2.5 prevista per demà.
-    # Si la consulta falla, assignem NA.
-
+    
     pm25 <- if (is.null(resposta_aire)) {
-
       NA_real_
-
     } else {
-
       hores_aire_dema <- substr(
         unlist(resposta_aire$hourly$time),
         1,
         10
       ) == dia_dema
-
+      
       mean(
         num(resposta_aire$hourly$pm2_5)[hores_aire_dema],
         na.rm = TRUE
       )
     }
-
-
-    # Retornem un resum de les condicions previstes:
-    # temperatura màxima, humitat mitjana i PM2.5 mitjana.
-
+    
     list(
       temp = max(temperatures, na.rm = TRUE),
       hum = mean(humitats, na.rm = TRUE),
       pm25 = pm25
     )
-
   }, error = function(e) {
-
-    # Si hi ha algun problema durant la consulta o el càlcul,
-    # retornem NULL.
-
     return(NULL)
   })
 }
 
-
-
-
-# ============================================================
-# 4. GESTIÓ I PREVISIÓ DE DESPESES
-# ============================================================
-
-# Categories que es poden seleccionar quan un usuari registra
-# una despesa relacionada amb la seva situació o tractament.
-
-CATS <- c(
-  "Medicació",
-  "Visites / proves",
-  "Teràpies (fisio, psico…)",
-  "Transport",
-  "Adaptacions de la llar",
-  "Altres"
-)
-
-
-# ------------------------------------------------------------
-# 4.1. Calcular una previsió de les despeses d'un usuari
-# ------------------------------------------------------------
-
-# Aquesta funció analitza les despeses mensuals i les relaciona
-# amb el nivell de malestar registrat per l'usuari.
-#
-# Si hi ha prou dades, utilitza una regressió lineal per estimar
-# les despeses a partir del malestar mitjà mensual.
-#
-# Si no hi ha prou informació, calcula una mitjana de les
-# despeses dels últims mesos.
+# ---------- 4. Despeses ---------------------------------------------
+CATS <- c("Medicació", "Visites / proves", "Teràpies (fisio, psico…)", "Transport",
+          "Adaptacions de la llar", "Altres")
 
 expense_forecast <- function(uid) {
-
-  # Primer recuperem les despeses de l'usuari.
-  # Agrupem els registres per mes i sumem els imports
-  # per saber quant ha gastat cada mes.
-
-  despeses <- q(
-    "SELECT
-substr(data, 1, 7) AS mes,
-SUM(quantitat) AS total
-FROM expenses
-WHERE user_id = ?
-  GROUP BY mes
-ORDER BY mes",
-    uid
-  )
-
-
-  # Si l'usuari encara no ha registrat cap despesa,
-  # no podem fer cap previsió.
-
-  if (nrow(despeses) == 0) {
-    return(NULL)
+  e <- q("SELECT substr(data,1,7) AS mes, SUM(quantitat) AS total FROM expenses
+WHERE user_id = ? GROUP BY mes ORDER BY mes", uid)
+  if (nrow(e) == 0) return(NULL)
+  d <- q("SELECT substr(data,1,7) AS mes, AVG(reportat) AS malestar FROM daily
+WHERE user_id = ? GROUP BY mes", uid)
+  j <- inner_join(e, d, by = "mes")
+  if (nrow(j) >= 4) {
+    fit <- lm(total ~ malestar, data = j)
+    list(valor = max(0, unname(predict(fit, data.frame(malestar = tail(j$malestar, 1))))),
+         metode = "regressió despesa ~ malestar mitjà del mes (últim mes com a referència)")
+  } else {
+    list(valor = mean(tail(e$total, 3)),
+         metode = "mitjana dels últims mesos (calen ≥4 mesos amb registres diaris per al model)")
   }
+}
 
+# ---------- 5. Correu i contrasenyes --------------------------------
+hash_tok <- function(tok) bin2hex(hash(charToRaw(tolower(trimws(tok)))))
 
-  # Ara obtenim el nivell mitjà de malestar de cada mes.
-  # Per fer-ho, utilitzem els valors reportats a la taula daily.
+send_mail <- function(to, subject, body) {
+  host <- Sys.getenv("MSAPP_SMTP_HOST")
+  if (!nzchar(host) || !requireNamespace("emayili", quietly = TRUE)) {
+    message("[MODE DESENVOLUPAMENT: SMTP no configurat] Correu per a ", to, " — ", subject, "\n", body)
+    return(invisible(FALSE))
+  }
+  tryCatch({
+    em <- emayili::envelope(to = to, from = Sys.getenv("MSAPP_SMTP_FROM"), subject = subject)
+    em <- emayili::text(em, body)
+    smtp <- emayili::server(host = host, port = as.integer(Sys.getenv("MSAPP_SMTP_PORT", "587")),
+                            username = Sys.getenv("MSAPP_SMTP_USER"),
+                            password = Sys.getenv("MSAPP_SMTP_PASS"))
+    smtp(em, verbose = FALSE); invisible(TRUE)
+  }, error = function(e) { message("Error enviant correu: ", conditionMessage(e)); invisible(FALSE) })
+}
 
-  malestar_mensual <- q(
-    "SELECT
-substr(data, 1, 7) AS mes,
-AVG(reportat) AS malestar
-FROM daily
-WHERE user_id = ?
-  GROUP BY mes",
-    uid
-  )
+valid_email <- function(x) grepl("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", x)
 
+san_choices <- function() {
+  s <- q("SELECT id, nom, username FROM users WHERE role = 'sanitari' AND terms_at IS NOT NULL ORDER BY nom")
+  lab <- ifelse(is.na(s$nom) | s$nom == "", s$username, paste0(s$nom, " (", s$username, ")"))
+  c("— Cap sanitari assignat —" = "", setNames(s$id, lab))
+}
 
-  # Unim les despeses i el malestar mensual.
-  # Només conservem els mesos que tenen informació
-  # disponible a les dues taules.
+# ---------- 6. Termes i condicions (prototip) -----------------------
+terms_modal <- function(role) modalDialog(
+  title = "Termes i condicions (prototip)", easyClose = FALSE, size = "l",
+  p("Aquesta aplicació és un prototip d'investigació/docència. ",
+    strong("No és un producte sanitari"), " ni substitueix el criteri del teu equip mèdic."),
+  tags$ul(
+    tags$li("Les dades de salut són dades de categoria especial (RGPD, art. 9): només es tracten amb el teu consentiment explícit."),
+    tags$li("Un sanitari només veu les dades dels pacients que l'han triat com a sanitari de referència."),
+    tags$li("Els investigadors només accedeixen a dades pseudonimitzades de pacients que han acceptat compartir-les."),
+    tags$li("Pots exportar o esborrar les teves dades en qualsevol moment (pendent d'implementar).")),
+  checkboxInput("acc_terms", "He llegit i accepto els termes i condicions", FALSE),
+  if (role == "pacient") checkboxInput("acc_share",
+                                       "(Opcional) Accepto compartir estadístiques pseudonimitzades per millorar el model general d'altres usuaris i per a recerca", FALSE),
+  footer = actionButton("terms_ok", "Continua", class = "btn-primary"))
 
-  dades <- inner_join(
-    despeses,
-    malestar_mensual,
-    by = "mes"
-  )
+COL <- list(
+  brand = "#1D4ED8", ink = "#0F172A", muted = "#64748B", grid = "#E2E8F0",
+  good = "#15803D", mid = "#B45309", bad = "#B91C1C",
+  good_bg = "#DCFCE7", mid_bg = "#FEF3C7", bad_bg = "#FEE2E2",
+  worse = "#D55E00", better = "#0072B2"
+)
+CAT_PAL <- c("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#999999")
 
+sev_col <- function(x) if (x < 3.5) COL$good else if (x < 6.5) COL$mid else COL$bad
 
-  # Si tenim almenys quatre mesos amb dades,
-  # podem intentar estimar la relació entre despeses
-  # i nivell de malestar mitjançant una regressió lineal.
-
-  if (nrow(dades) >= 4) {
-
-    # Ajustem el model: les despeses totals depenen
-    # del malestar mitjà registrat durant cada mes.
-
-    model <- lm(
-      total ~ malestar,
-      data = dades
+theme_ms <- function(base = 12) {
+  theme_minimal(base_size = base) +
+    theme(
+      text = element_text(colour = COL$ink),
+      plot.title = element_text(face = "bold"),
+      axis.text = element_text(colour = COL$muted),
+      panel.grid.minor = element_blank(),
+      panel.grid.major.x = element_blank(),
+      panel.grid.major.y = element_line(colour = COL$grid),
+      strip.text = element_text(face = "bold"),
+      legend.position = "bottom"
     )
+}
 
-
-    # Utilitzem el malestar de l'últim mes disponible
-    # com a referència per calcular la previsió.
-
-    ultim_malestar <- tail(
-      dades$malestar,
-      1
-    )
-
-    previsio <- predict(
-      model,
-      data.frame(malestar = ultim_malestar)
-    )
-
-
-    # Retornem la despesa estimada i el mètode utilitzat.
-    # Evitem que la previsió sigui negativa.
-
-    return(
-      list(
-        valor = max(0, unname(previsio)),
-        metode = paste(
-          "Regressió lineal entre la despesa mensual",
-          "i el malestar mitjà de l'últim mes."
+# ---------- 7. UI ---------------------------------------------------
+auth_ui <- div(
+  class = "auth-bg",
+  div(
+    class = "auth-card",
+    div(
+      class = "auth-brand",
+      div(class = "auth-logo", "MS"),
+      h3("MS Companion", class = "auth-title"),
+      p("Seguiment personalitzat de l'esclerosi múltiple", class = "auth-subtitle")
+    ),
+    navset_pill(
+      id = "auth_tabs",
+      nav_panel(
+        "Inicia sessió",
+        div(
+          class = "auth-pane",
+          textInput("li_user", "Usuari o correu", placeholder = "nom@exemple.com", width = "100%"),
+          passwordInput("li_pw", "Contrasenya", placeholder = "••••••••", width = "100%"),
+          actionButton("li_go", "Entra", class = "btn-auth-primary w-100 mt-2")
+        )
+      ),
+      nav_panel(
+        "Registre",
+        div(
+          class = "auth-pane",
+          radioButtons(
+            "rg_role", "Sóc…",
+            c("Pacient" = "pacient", "Sanitari" = "sanitari", "Investigador" = "investigador"),
+            inline = TRUE
+          ),
+          textInput("rg_nom", "Nom i cognoms", width = "100%"),
+          textInput("rg_user", "Nom d'usuari", width = "100%"),
+          textInput("rg_email", "Correu electrònic", width = "100%"),
+          passwordInput("rg_pw", "Contrasenya (mín. 8 caràcters)", width = "100%"),
+          passwordInput("rg_pw2", "Repeteix la contrasenya", width = "100%"),
+          conditionalPanel(
+            "input.rg_role == 'sanitari'",
+            textInput("rg_colegiat", "Número de col·legiat", width = "100%")
+          ),
+          conditionalPanel(
+            "input.rg_role == 'investigador'",
+            passwordInput("rg_code", "Codi d'accés d'investigador", width = "100%")
+          ),
+          actionButton("rg_go", "Crea el compte", class = "btn-auth-primary w-100 mt-2")
+        )
+      ),
+      nav_panel(
+        "Recuperar",
+        div(
+          class = "auth-pane",
+          p("1. Indica el teu correu i t'enviarem un codi (caduca en 30 minuts).", class = "auth-hint"),
+          textInput("fp_email", "Correu electrònic", width = "100%"),
+          actionButton("fp_send", "Envia el codi", class = "btn-auth-secondary w-100 mb-3"),
+          hr(class = "auth-divider"),
+          p("2. Introdueix el codi rebut i la nova contrasenya.", class = "auth-hint"),
+          textInput("fp_code", "Codi", width = "100%"),
+          passwordInput("fp_pw", "Nova contrasenya (mín. 8 caràcters)", width = "100%"),
+          actionButton("fp_reset", "Canvia la contrasenya", class = "btn-auth-primary w-100 mt-2")
         )
       )
     )
-
-  } else {
-
-    # Si no tenim quatre mesos amb informació compartida,
-    # fem servir una alternativa més senzilla:
-    # la mitjana de les despeses dels últims tres mesos
-    # disponibles a la base de dades.
-
-    previsio <- mean(
-      tail(despeses$total, 3)
-    )
-
-
-    # Retornem el resultat indicant que s'ha utilitzat
-# la mitjana dels últims mesos.
-
-return(
-  list(
-    valor = previsio,
-    metode = paste(
-      "Mitjana de les despeses dels últims mesos.",
-      "Calen almenys quatre mesos amb dades compartides",
-      "per utilitzar el model de regressió."
-    )
   )
 )
-}
-}
-
-
-
-
-
-# ============================================================
-# 5. GESTIÓ DEL CORREU ELECTRÒNIC I LES CONTRASENYES
-# ============================================================
-
-
-# ------------------------------------------------------------
-# 5.1. Crear un hash d'un token
-# ------------------------------------------------------------
-
-# Aquesta funció transforma un token en un hash.
-# Abans de fer-ho, elimina els espais sobrants i converteix
-# totes les lletres a minúscules per mantenir un format uniforme.
-
-hash_tok <- function(tok) {
-  
-  token_net <- tolower(trimws(tok))
-  
-  hash_resultat <- hash(
-    charToRaw(token_net)
-  )
-  
-  return(bin2hex(hash_resultat))
-}
-
-
-# ------------------------------------------------------------
-# 5.2. Enviar correus electrònics
-# ------------------------------------------------------------
-
-# Aquesta funció permet enviar correus des de l'aplicació.
-# Utilitza el servidor SMTP configurat mitjançant variables
-# d'entorn, de manera que les credencials no apareixen al codi.
-
-send_mail <- function(to, subject, body) {
-  
-  # Llegim l'adreça del servidor SMTP.
-  host <- Sys.getenv("MSAPP_SMTP_HOST")
-  
-  
-  # Abans d'enviar el correu, comprovem que tenim configurat
-  # el servidor i que el paquet necessari està instal·lat.
-  
-  if (!nzchar(host) ||
-      !requireNamespace("emayili", quietly = TRUE)) {
-    
-    # Si no podem enviar correus, mostrem el contingut
-    # a la consola. Això permet provar l'aplicació
-    # sense necessitat de tenir un servidor SMTP configurat.
-    
-    message(
-      "[MODE DESENVOLUPAMENT: SMTP no configurat] ",
-      "Correu per a ", to,
-      " — ", subject, "\n",
-      body
-    )
-    
-    return(invisible(FALSE))
-  }
-  
-  
-  # Si la configuració és correcta, preparem i enviem el correu.
-  
-  tryCatch({
-    
-    # Creem el missatge amb el destinatari, el remitent
-    # i l'assumpte corresponent.
-    
-    correu <- emayili::envelope(
-      to = to,
-      from = Sys.getenv("MSAPP_SMTP_FROM"),
-      subject = subject
-    )
-    
-    
-    # Afegim el contingut del missatge.
-    
-    correu <- emayili::text(
-      correu,
-      body
-    )
-    
-    
-    # Configurem la connexió amb el servidor de correu.
-    # El port 587 és el valor utilitzat per defecte.
-    
-    servidor <- emayili::server(
-      host = host,
-      port = as.integer(Sys.getenv("MSAPP_SMTP_PORT", "587")),
-      username = Sys.getenv("MSAPP_SMTP_USER"),
-      password = Sys.getenv("MSAPP_SMTP_PASS")
-    )
-    
-    
-    # Enviem el correu electrònic.
-    
-    servidor(correu, verbose = FALSE)
-    
-    return(invisible(TRUE))
-    
-    
-  }, error = function(e) {
-    
-    # Si es produeix algun error durant l'enviament,
-    # mostrem el motiu a la consola i indiquem que
-    # el correu no s'ha pogut enviar.
-    
-    message(
-      "Error enviant correu: ",
-      conditionMessage(e)
-    )
-    
-    return(invisible(FALSE))
-  })
-}
-
-
-# ------------------------------------------------------------
-# 5.3. Comprovar si una adreça de correu és vàlida
-# ------------------------------------------------------------
-
-# Aquesta funció comprova que el correu tingui una estructura
-# bàsica correcta: un nom, una arrova, un domini i una extensió.
-
-valid_email <- function(x) {
-  
-  grepl(
-    "^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$",
-    x
-  )
-}
-
-
-# ------------------------------------------------------------
-# 5.4. Obtenir la llista de professionals sanitaris
-# ------------------------------------------------------------
-
-# Aquesta funció consulta la base de dades i recupera
-# els usuaris que tenen el rol de sanitari i que han
-# acceptat els termes i condicions.
-#
-# El resultat es prepara en un format que es pot utilitzar
-# directament en un menú desplegable de l'aplicació.
-
-san_choices <- function() {
-  
-  # Recuperem les dades dels professionals sanitaris.
-  # Els ordenem alfabèticament segons el seu nom.
-  
-  sanitaris <- q(
-    "SELECT id, nom, username
-     FROM users
-     WHERE role = 'sanitari'
-       AND terms_at IS NOT NULL
-     ORDER BY nom"
-  )
-  
-  
-  # Preparem el text que apareixerà al menú.
-  # Si el professional no té nom registrat, mostrem
-  # directament el seu nom d'usuari.
-  # Si té nom, també hi afegim el username entre parèntesis.
-  
-  etiquetes <- ifelse(
-    is.na(sanitaris$nom) | sanitaris$nom == "",
-    sanitaris$username,
-    paste0(
-      sanitaris$nom,
-      " (",
-      sanitaris$username,
-      ")"
-    )
-  )
-  
-  
-  # Creem les opcions del menú desplegable.
-  # Cada professional queda identificat pel seu ID.
-  # També afegim una primera opció per deixar el pacient
-  # sense cap professional sanitari assignat.
-  
-  opcions <- c(
-    "— Cap sanitari assignat —" = "",
-    setNames(sanitaris$id, etiquetes)
-  )
-  
-  return(opcions)
-}
-
-
-
-
-# ---------- 6. Termes i condicions (prototip) -----------------------
-
-terms_modal <- function(role) {
-  
-  modalDialog(
-    title = "Termes i condicions (prototip)",
-    easyClose = FALSE,
-    size = "l",
-    
-    # Avís sobre l'ús de l'aplicació
-    p(
-      "Aquesta aplicació és un prototip d'investigació/docència. ",
-      strong("No és un producte sanitari"),
-      " ni substitueix el criteri del teu equip mèdic."
-    ),
-    
-    # Informació sobre privacitat i tractament de dades
-    tags$ul(
-      tags$li(
-        "Les dades de salut són dades de categoria especial ",
-        "(RGPD, art. 9) i només es tracten amb el teu consentiment explícit."
-      ),
-      
-      tags$li(
-        "Un sanitari només pot veure les dades dels pacients ",
-        "que l'han triat com a sanitari de referència."
-      ),
-      
-      tags$li(
-        "Els investigadors només accedeixen a dades pseudonimitzades ",
-        "dels pacients que han acceptat compartir-les."
-      ),
-      
-      tags$li(
-        "Pots exportar o esborrar les teves dades en qualsevol moment ",
-        "(funcionalitat pendent d'implementar)."
-      )
-    ),
-    
-    # Acceptació obligatòria dels termes
-    checkboxInput(
-      inputId = "acc_terms",
-      label = "He llegit i accepto els termes i condicions",
-      value = FALSE
-    ),
-    
-    # Compartició opcional de dades per als pacients
-    if (role == "pacient") {
-      checkboxInput(
-        inputId = "acc_share",
-        label = paste(
-          "(Opcional) Accepto compartir estadístiques pseudonimitzades",
-          "per millorar el model general d'altres usuaris i per a recerca"
-        ),
-        value = FALSE
-      )
-    },
-    
-    # Botó per continuar
-    footer = actionButton(
-      inputId = "terms_ok",
-      label = "Continua",
-      class = "btn-primary"
-    )
-  )
-}
-
-
-
-# ---------- 7. UI ---------------------------------------------------
-auth_ui <- card(
-  card_header("MS Companion"),
-  navset_tab(
-    nav_panel("Inici de sessió",
-              textInput("li_user", "Usuari o correu"), passwordInput("li_pw", "Contrasenya"),
-              actionButton("li_go", "Entra", class = "btn-primary")),
-    nav_panel("Registre",
-              radioButtons("rg_role", "Sóc…", c("Pacient" = "pacient", "Sanitari" = "sanitari",
-                                                "Investigador" = "investigador"), inline = TRUE),
-              textInput("rg_nom", "Nom i cognoms"),
-              textInput("rg_user", "Nom d'usuari"),
-              textInput("rg_email", "Correu electrònic"),
-              passwordInput("rg_pw", "Contrasenya (mín. 8 caràcters)"),
-              passwordInput("rg_pw2", "Repeteix la contrasenya"),
-              conditionalPanel("input.rg_role == 'sanitari'",
-                               textInput("rg_colegiat", "Número de col·legiat")),
-              conditionalPanel("input.rg_role == 'investigador'",
-                               passwordInput("rg_code", "Codi d'accés d'investigador")),
-              actionButton("rg_go", "Crea el compte", class = "btn-primary")),
-    nav_panel("He oblidat la contrasenya",
-              p("1. Indica el teu correu i t'enviarem un codi (caduca en 30 minuts)."),
-              textInput("fp_email", "Correu electrònic"),
-              actionButton("fp_send", "Envia el codi"),
-              hr(),
-              p("2. Introdueix el codi rebut i la nova contrasenya."),
-              textInput("fp_code", "Codi"),
-              passwordInput("fp_pw", "Nova contrasenya (mín. 8 caràcters)"),
-              actionButton("fp_reset", "Canvia la contrasenya", class = "btn-primary"))))
 
 stats_panels <- function() tagList(
   uiOutput("kpis"),
   layout_columns(col_widths = c(7, 5),
-                 card(card_header("Malestar: reportat vs previst"), plotOutput("p_time", height = 280)),
-                 card(card_header("Què t'influeix més"), plotOutput("p_drivers", height = 280))),
+                 card(card_header("Malestar: reportat vs previst"), plotOutput("p_time", height = 300)),
+                 card(card_header("Què t'influeix més"), plotOutput("p_drivers", height = 300))),
+  layout_columns(col_widths = c(5, 7),
+                 card(card_header("Calendari de malestar"), plotOutput("p_cal", height = 260)),
+                 card(card_header("Malestar segons cada factor"), plotOutput("p_factors", height = 260))),
   card(card_header("Resum en llenguatge planer"), uiOutput("plain")),
   card(card_header("Exactitud de les prediccions de demà"), uiOutput("calib_txt")),
   card(card_header("Despeses mensuals"), plotOutput("p_exp", height = 250)),
@@ -1589,111 +658,573 @@ infeccions_ui <- function(id_prefix = "") tagList(
                                 c("Lleu" = 1, "Moderat" = 2, "Greu" = 3), inline = TRUE)))
 
 main_ui <- function(role) {
-  head <- div(class = "d-flex justify-content-between align-items-center mb-2",
-              strong(textOutput("whoami", inline = TRUE)),
-              actionButton("logout", "Surt", class = "btn-sm btn-outline-secondary"))
-  if (role == "sanitari") {
-    tagList(head, selectInput("pat_sel", "Pacient", choices = NULL),
-            navset_card_tab(
-              nav_panel("Estadístiques", stats_panels()),
-              nav_panel("Comentaris clínics",
-                        layout_columns(col_widths = c(5, 7),
-                                       card(textAreaInput("note_txt", "Nou comentari", rows = 5, width = "100%"),
-                                            checkboxInput("note_vis", "Visible per al pacient", TRUE),
-                                            actionButton("note_add", "Desa el comentari", class = "btn-primary")),
-                                       card(DTOutput("t_notes"))))))
+  head <- div(
+    class = "med-topbar",
+    div(
+      class = "med-brand-group",
+      span(class = "med-app-pill", "MS Companion"),
+      div(
+        class = "med-user-badge",
+        span(class = "med-user-dot"),
+        textOutput("whoami", inline = TRUE)
+      )
+    ),
+    actionButton("logout", "Surt", class = "btn-med-danger")
+  )
+  
+  body <- if (role == "sanitari") {
+    tagList(
+      card(
+        card_header("Selecció de pacient"),
+        selectInput("pat_sel", "Pacient assignat", choices = NULL),
+        span(class = "med-info-note", "Només es mostren pacients que t'han seleccionat al seu perfil.")
+      ),
+      navset_card_tab(
+        nav_panel("Estadístiques", stats_panels()),
+        nav_panel(
+          "Comentaris clínics",
+          layout_columns(
+            col_widths = c(5, 7),
+            card(
+              card_header("Nou comentari clínic"),
+              textAreaInput("note_txt", "Observacions", rows = 4, width = "100%"),
+              checkboxInput("note_vis", "Visible per al pacient", TRUE),
+              actionButton("note_add", "Desa el comentari", class = "btn-med-success")
+            ),
+            card(card_header("Historial de comentaris"), DTOutput("t_notes"))
+          )
+        )
+      )
+    )
   } else if (role == "investigador") {
-    tagList(head, navset_card_tab(
-      nav_panel("Dataset",
-                layout_columns(col_widths = c(4, 4, 4),
-                               selectizeInput("rs_sexe", "Sexe biològic", NULL, multiple = TRUE),
-                               selectizeInput("rs_em", "Tipus d'EM", NULL, multiple = TRUE),
-                               div(br(), downloadButton("dl_csv", "Descarrega CSV"))),
-                uiOutput("rs_kpis"), DTOutput("rs_table")),
-      nav_panel("Gràfics",
-                selectInput("rs_plot", "Gràfic", c(
-                  "Malestar per sexe biològic" = "sexe", "Malestar vs temperatura" = "temp",
-                  "Malestar vs hores de son" = "son", "Malestar per tipus d'EM" = "em",
-                  "Previst vs reportat (calibratge)" = "calib", "Matriu de correlacions" = "cor")),
-                plotOutput("rs_plot_out", height = 450)),
-      nav_panel("Anàlisi",
-                selectizeInput("rs_pred", "Variables explicatives (resposta: malestar reportat)",
-                               c("son", "estres", "activitat", "cigarretes", "refredat", "febre_graus", "infeccio",
-                                 "canvi_loc", "temp", "humitat", "pm25", "sexe", "tipus_em"),
-                               selected = c("son", "estres", "temp"), multiple = TRUE),
-                p(em("Si hi ha lme4 instal·lat s'ajusta un model mixt amb intercepció aleatòria per pacient; ",
-                     "si no, una regressió lineal (sense tenir en compte mesures repetides).")),
-                verbatimTextOutput("rs_method"), DTOutput("rs_coefs"))))
+    navset_card_tab(
+      nav_panel(
+        "Dataset",
+        div(class = "med-info-banner",
+            strong("Dades pseudonimitzades: "),
+            em("només s'inclouen pacients que han acceptat compartir estadístiques.")),
+        layout_columns(
+          col_widths = c(4, 4, 4),
+          selectizeInput("rs_sexe", "Sexe biològic", NULL, multiple = TRUE),
+          selectizeInput("rs_em", "Tipus d'EM", NULL, multiple = TRUE),
+          div(style = "padding-top: 1.65rem;",
+              downloadButton("dl_csv", "Descarrega CSV", class = "btn-med-info"))
+        ),
+        uiOutput("rs_kpis"),
+        DTOutput("rs_table")
+      ),
+      nav_panel(
+        "Gràfics",
+        selectInput("rs_plot", "Tipus de gràfic", c(
+          "Malestar per sexe biològic" = "sexe", "Malestar vs temperatura" = "temp",
+          "Malestar vs hores de son" = "son", "Malestar per tipus d'EM" = "em",
+          "Previst vs reportat (calibratge)" = "calib", "Matriu de correlacions" = "cor"
+        )),
+        plotOutput("rs_plot_out", height = 430)
+      ),
+      nav_panel(
+        "Anàlisi",
+        selectizeInput(
+          "rs_pred", "Variables explicatives (resposta: malestar reportat)",
+          c("son", "estres", "activitat", "cigarretes", "refredat", "febre_graus", "infeccio",
+            "canvi_loc", "temp", "humitat", "pm25", "sexe", "tipus_em"),
+          selected = c("son", "estres", "temp"), multiple = TRUE
+        ),
+        span(class = "med-info-note",
+             "S'ajusta un model mixt (lme4) si hi ha ≥3 pacients; en cas contrari, regressió lineal."),
+        verbatimTextOutput("rs_method"),
+        DTOutput("rs_coefs")
+      )
+    )
   } else {
-    tagList(head, navset_card_tab(
-      nav_panel("Avui",
-                uiOutput("survey_ui"),
-                layout_columns(col_widths = c(6, 6),
-                               card(card_header("Formulari diari"),
-                                    sliderInput("son", "Hores de son", 0, 12, 7, step = 0.5),
-                                    sliderInput("estres", "Estrès (0-10)", 0, 10, 4),
-                                    numericInput("activitat", "Activitat física (min)", 30, 0, 300),
-                                    numericInput("cigarretes", "Cigarretes fumades avui (0 si cap)", 0, 0, 80),
-                                    infeccions_ui(),
-                                    checkboxInput("canvi_loc", "Canvi de localitat (temporal o permanent)")),
-                               card(card_header("Predicció instantània"), uiOutput("pred_box"),
-                                    hr(),
-                                    sliderInput("reportat", "Com et sents realment? (0 = molt bé, 10 = molt malament)", 0, 10, 4, step = 0.5),
-                                    actionButton("save_daily", "Desa el registre d'avui i personalitza el model", class = "btn-primary")))),
-      nav_panel("Demà",
-                layout_columns(col_widths = c(6, 6),
-                               card(card_header("Com preveus que serà demà?"),
-                                    sliderInput("son_d", "Hores de son previstes", 0, 12, 7, step = 0.5),
-                                    sliderInput("estres_d", "Estrès esperat (0-10)", 0, 10, 4),
-                                    numericInput("act_d", "Activitat prevista (min)", 30, 0, 300),
-                                    numericInput("cig_d", "Cigarretes previstes", 0, 0, 80),
-                                    checkboxInput("cont_malalt", "Espero seguir malalt (usa la malaltia marcada a «Avui»)"),
-                                    checkboxInput("canvi_d", "Canvi de localitat demà"),
-                                    actionButton("get_env_d", "Obté la previsió meteo de demà"),
-                                    layout_columns(numericInput("temp_d", "Temp. màx. (°C)", 22), numericInput("hum_d", "Humitat (%)", 50),
-                                                   numericInput("pm_d", "PM2.5 (µg/m³)", 10))),
-                               card(card_header("Predicció per a demà"), uiOutput("fc_box"),
-                                    actionButton("save_fc", "Desa la predicció (després te'n preguntarem l'exactitud)",
-                                                 class = "btn-primary")))),
-      nav_panel("Ambient",
-                card(p("Factors ambientals del moment (Open-Meteo, segons la localitat del perfil)."),
-                     actionButton("get_env", "Obté ambient actual"),
-                     layout_columns(numericInput("temp_in", "Temperatura (°C)", 20),
-                                    numericInput("hum_in", "Humitat (%)", 50),
-                                    numericInput("pres_in", "Pressió (hPa)", 1013),
-                                    numericInput("pm_in", "PM2.5 (µg/m³)", 10)))),
-      nav_panel("Perfil inicial",
-                card(layout_columns(col_widths = c(4, 4, 4),
-                                    numericInput("altura", "Altura (cm)", NA), numericInput("edat", "Edat", NA),
-                                    selectInput("sexe", "Sexe biològic", c("Femení", "Masculí", "Intersex / altre")),
-                                    numericInput("pes", "Pes (kg)", NA), textInput("localitat", "Localitat"),
-                                    selectInput("tipus_em", "Tipus d'EM", c("Desconegut", "EMRR", "EMPS", "EMPP")),
-                                    numericInput("anys_dx", "Anys des del diagnòstic", NA),
-                                    selectInput("genetica", "Predisposició genètica (p.ex. HLA-DRB1*15:01)", c("Desconeguda", "Sí", "No")),
-                                    checkboxInput("sens_calor", "Empitjoro amb la calor", TRUE),
-                                    selectInput("sanitari_id", "El meu sanitari (compartiràs les teves dades amb ell/a)", choices = NULL)),
-                     textAreaInput("antecedents", "Antecedents mèdics", rows = 3),
-                     actionButton("save_profile", "Desa el perfil", class = "btn-primary"))),
-      nav_panel("Despeses",
-                layout_columns(col_widths = c(4, 8),
-                               card(dateInput("e_data", "Data", TODAY()), selectInput("e_cat", "Categoria", CATS),
-                                    numericInput("e_q", "Import (€)", 0, 0), textInput("e_nota", "Nota"),
-                                    actionButton("e_add", "Afegeix", class = "btn-primary")),
-                               card(uiOutput("e_forecast"), DTOutput("t_exp")))),
+    navset_card_tab(
+      nav_panel(
+        "Avui",
+        uiOutput("survey_ui"),
+        layout_columns(
+          col_widths = c(6, 6),
+          card(
+            card_header("1. Registre d'hàbits i símptomes"),
+            sliderInput("son", "Hores de son", 0, 12, 7, step = 0.5),
+            sliderInput("estres", "Nivell d'estrès (0-10)", 0, 10, 4),
+            numericInput("activitat", "Activitat física (minuts)", 30, 0, 300),
+            numericInput("cigarretes", "Cigarretes fumades avui", 0, 0, 80),
+            infeccions_ui(),
+            checkboxInput("canvi_loc", "Canvi de localitat avui")
+          ),
+          card(
+            card_header("2. Estimació i valoració real"),
+            uiOutput("pred_box"),
+            hr(),
+            sliderInput("reportat", "Com et sents realment? (0 = molt bé, 10 = molt malament)", 0, 10, 4, step = 0.5),
+            actionButton("save_daily", "Desa el registre d'avui", class = "btn-med-success"),
+            span(class = "med-info-note", "En desar, s'actualitza el teu model bayesià personalitzat.")
+          )
+        )
+      ),
+      nav_panel(
+        "Demà",
+        layout_columns(
+          col_widths = c(6, 6),
+          card(
+            card_header("1. Planificació per a demà"),
+            sliderInput("son_d", "Hores de son previstes", 0, 12, 7, step = 0.5),
+            sliderInput("estres_d", "Estrès esperat (0-10)", 0, 10, 4),
+            numericInput("act_d", "Activitat prevista (minuts)", 30, 0, 300),
+            numericInput("cig_d", "Cigarretes previstes", 0, 0, 80),
+            checkboxInput("cont_malalt", "Espero seguir amb la malaltia marcada a «Avui»"),
+            checkboxInput("canvi_d", "Canvi de localitat demà"),
+            hr(),
+            actionButton("get_env_d", "Obté previsió meteo", class = "btn-med-info"),
+            span(class = "med-info-note mb-2", "Consulta automàtica a Open-Meteo segons la teva localitat."),
+            layout_columns(
+              numericInput("temp_d", "Temp. màx. (°C)", 22),
+              numericInput("hum_d", "Humitat (%)", 50),
+              numericInput("pm_d", "PM2.5 (µg/m³)", 10)
+            )
+          ),
+          card(
+            card_header("2. Predicció calibrada per a demà"),
+            uiOutput("fc_box"),
+            actionButton("save_fc", "Desa la predicció", class = "btn-med-success"),
+            span(class = "med-info-note", "Demà et preguntarem com d'encertada ha estat per calibrar el model.")
+          )
+        )
+      ),
+      nav_panel(
+        "Ambient",
+        card(
+          card_header("Condicions ambientals actuals"),
+          div(class = "med-info-banner",
+              strong("Dades meteorològiques: "),
+              em("es carreguen a partir de la localitat desada a «Perfil inicial».")),
+          actionButton("get_env", "Obté ambient actual", class = "btn-med-info"),
+          br(),
+          layout_columns(
+            numericInput("temp_in", "Temperatura (°C)", 20),
+            numericInput("hum_in", "Humitat (%)", 50),
+            numericInput("pres_in", "Pressió (hPa)", 1013),
+            numericInput("pm_in", "PM2.5 (µg/m³)", 10)
+          )
+        )
+      ),
+      nav_panel(
+        "Perfil inicial",
+        card(
+          card_header("Dades clíniques i demogràfiques"),
+          layout_columns(
+            col_widths = c(4, 4, 4),
+            numericInput("altura", "Altura (cm)", NA),
+            numericInput("edat", "Edat (anys)", NA),
+            selectInput("sexe", "Sexe biològic", c("Femení", "Masculí", "Intersex / altre")),
+            numericInput("pes", "Pes (kg)", NA),
+            textInput("localitat", "Localitat habitual"),
+            selectInput("tipus_em", "Tipus d'EM", c("Desconegut", "EMRR", "EMPS", "EMPP")),
+            numericInput("anys_dx", "Anys des del diagnòstic", NA),
+            selectInput("genetica", "Predisposició genètica (HLA-DRB1*15:01)", c("Desconeguda", "Sí", "No")),
+            selectInput("sanitari_id", "Sanitari de referència", choices = NULL)
+          ),
+          checkboxInput("sens_calor", "Empitjoro amb la calor (fenomen d'Uhthoff)", TRUE),
+          textAreaInput("antecedents", "Antecedents mèdics rellevants", rows = 3),
+          actionButton("save_profile", "Desa el perfil", class = "btn-med-success"),
+          span(class = "med-info-note", "En desar la localitat es calculen automàticament les coordenades.")
+        )
+      ),
+      nav_panel(
+        "Despeses",
+        layout_columns(
+          col_widths = c(4, 8),
+          card(
+            card_header("Nou registre de despesa"),
+            dateInput("e_data", "Data", TODAY()),
+            selectInput("e_cat", "Categoria", CATS),
+            numericInput("e_q", "Import (€)", 0, 0),
+            textInput("e_nota", "Nota opcional"),
+            actionButton("e_add", "Afegeix despesa", class = "btn-med-success")
+          ),
+          card(card_header("Previsió i historial"), uiOutput("e_forecast"), DTOutput("t_exp"))
+        )
+      ),
       nav_panel("Estadístiques", stats_panels()),
-      nav_panel("Comentaris del sanitari", card(DTOutput("t_my_notes")))))
+      nav_panel(
+        "Comentaris del sanitari",
+        card(
+          card_header("Notes del teu equip mèdic"),
+          DTOutput("t_my_notes")
+        )
+      )
+    )
   }
+  
+  div(class = "med-shell", head, body)
 }
 
-ui <- page_fluid(theme = bs_theme(version = 5, preset = "flatly"),
-                 titlePanel("MS Companion"), uiOutput("root"))
+auth_css <- "
+/* Fondo: casi blanco con dos halos azules muy suaves */
+.auth-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  overflow-y: auto;
+  display: flex;
+  padding: 2rem 1rem;
+  background:
+    radial-gradient(circle at 10% 0%, rgba(37, 99, 235, 0.10), transparent 40%),
+    radial-gradient(circle at 100% 100%, rgba(37, 99, 235, 0.08), transparent 45%),
+    #f6f8fc;
+  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+
+/* Tarjeta blanca centrada */
+.auth-card {
+  margin: auto;
+  width: 100%;
+  max-width: 420px;
+  padding: 2.4rem 2.2rem 2rem 2.2rem;
+  border-radius: 24px;
+  background: #ffffff;
+  border: 1px solid #e5e9f2;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04),
+              0 12px 40px rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+}
+
+/* Cabecera */
+.auth-brand { text-align: center; margin-bottom: 1.6rem; }
+.auth-logo {
+  width: 48px; height: 48px;
+  margin: 0 auto 0.9rem auto;
+  border-radius: 14px;
+  background: #2563eb;
+  display: flex; align-items: center; justify-content: center;
+  font-weight: 700; font-size: 1.1rem; color: #ffffff;
+  letter-spacing: 0.5px;
+}
+.auth-title { margin: 0; font-weight: 600; color: #0f172a; font-size: 1.5rem; }
+.auth-subtitle { margin: 0.35rem 0 0 0; font-size: 0.88rem; color: #64748b; }
+
+/* Pestañas estilo subrayado (como Google) */
+.auth-card .nav-pills {
+  display: flex;
+  gap: 0;
+  padding: 0;
+  margin-bottom: 1.5rem;
+  border-bottom: 1px solid #e5e9f2;
+  background: transparent;
+  border-radius: 0;
+}
+.auth-card .nav-pills .nav-item { flex: 1; text-align: center; }
+.auth-card .nav-pills .nav-link {
+  color: #64748b;
+  font-size: 0.9rem;
+  font-weight: 500;
+  background: transparent;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  padding: 0.6rem 0.4rem;
+  margin-bottom: -1px;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.auth-card .nav-pills .nav-link:hover { color: #0f172a; }
+.auth-card .nav-pills .nav-link.active {
+  background: transparent;
+  color: #2563eb;
+  border-bottom-color: #2563eb;
+}
+
+/* Etiquetas e inputs */
+.auth-pane .control-label,
+.auth-pane label {
+  color: #334155;
+  font-size: 0.84rem;
+  font-weight: 500;
+  margin-bottom: 0.3rem;
+}
+.auth-pane .form-control {
+  background-color: #ffffff;
+  border: 1px solid #cbd5e1;
+  color: #0f172a;
+  border-radius: 10px;
+  padding: 0.65rem 0.9rem;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.auth-pane .form-control:hover { border-color: #94a3b8; }
+.auth-pane .form-control:focus {
+  background-color: #ffffff;
+  color: #0f172a;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.15);
+}
+.auth-pane .form-control::placeholder { color: #94a3b8; }
+.auth-pane .form-check-label { color: #334155; }
+.auth-pane .form-check-input:checked {
+  background-color: #2563eb;
+  border-color: #2563eb;
+}
+.auth-hint { font-size: 0.84rem; color: #64748b; margin-bottom: 0.75rem; }
+.auth-divider { border-color: #e5e9f2; margin: 1.25rem 0; opacity: 1; }
+
+/* Botones */
+.btn-auth-primary {
+  background: #2563eb;
+  border: none;
+  color: #ffffff !important;
+  font-weight: 600;
+  padding: 0.7rem 1rem;
+  border-radius: 10px;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+}
+.btn-auth-primary:hover {
+  background: #1d4ed8;
+  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.25);
+}
+
+.btn-auth-secondary {
+  background: #eff4ff;
+  border: 1px solid transparent;
+  color: #2563eb !important;
+  font-weight: 600;
+  padding: 0.6rem 1rem;
+  border-radius: 10px;
+}
+.btn-auth-secondary:hover { background: #dbe7ff; }
+"
+
+med_css <- "
+/* Fondo general luminoso y tipografía limpia */
+body {
+  background-color: #f3f6fa;
+  color: #1e293b;
+  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+.med-shell {
+  max-width: 1220px;
+  margin: 0 auto;
+  padding: 0.85rem 1rem 2.5rem 1rem;
+}
+
+/* Cabecera superior estilo portal de salud (degradado Marino -> Turquesa) */
+.med-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: linear-gradient(135deg, #0f3d68 0%, #0d9488 100%);
+  border-radius: 14px;
+  padding: 0.75rem 1.25rem;
+  margin-bottom: 1.1rem;
+  box-shadow: 0 6px 18px rgba(15, 61, 104, 0.14);
+  color: #ffffff;
+}
+.med-brand-group {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+.med-app-pill {
+  background: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 0.82rem;
+  letter-spacing: 0.4px;
+  padding: 0.22rem 0.65rem;
+  border-radius: 999px;
+}
+.med-user-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  font-size: 0.94rem;
+  color: #ffffff;
+}
+.med-user-dot {
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: #5eead4;
+  box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.25);
+}
+
+/* Pestañas de navegación con acento Turquesa */
+.med-shell .nav-tabs {
+  border-bottom: 2px solid #dce4ee;
+  gap: 0.25rem;
+  background: #ffffff;
+  padding: 0.45rem 0.65rem 0 0.65rem;
+  border-radius: 12px 12px 0 0;
+}
+.med-shell .nav-tabs .nav-link {
+  color: #475569;
+  font-weight: 600;
+  font-size: 0.91rem;
+  padding: 0.55rem 0.95rem;
+  border: none;
+  border-bottom: 3px solid transparent;
+  border-radius: 8px 8px 0 0;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.med-shell .nav-tabs .nav-link:hover {
+  color: #0d9488;
+  background: #f0fdfa;
+}
+.med-shell .nav-tabs .nav-link.active {
+  color: #0f766e;
+  background: #f0fdfa;
+  border-bottom: 3px solid #0d9488;
+}
+
+/* Tarjetas blancas con detalle sutil en el encabezado */
+.med-shell .card {
+  background: #ffffff;
+  border: 1px solid #dce4ee;
+  border-radius: 12px;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03);
+  margin-bottom: 1rem;
+}
+.med-shell .card-header {
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  border-left: 4px solid #0d9488;
+  font-weight: 700;
+  color: #0f172a;
+  font-size: 0.96rem;
+  padding: 0.68rem 1rem;
+}
+
+/* Jerarquía: Negrita para preguntas principales, Cursiva para info adicional */
+.med-shell .control-label {
+  font-weight: 600;
+  color: #1e293b;
+  font-size: 0.9rem;
+  margin-bottom: 0.25rem;
+}
+.med-info-note {
+  display: block;
+  font-style: italic;
+  font-size: 0.83rem;
+  color: #526071;
+  margin-top: 0.35rem;
+  line-height: 1.35;
+}
+.med-info-banner {
+  background: #eff6ff;
+  border-left: 4px solid #1d4ed8;
+  color: #1e3a8a;
+  padding: 0.65rem 0.9rem;
+  border-radius: 8px;
+  font-size: 0.88rem;
+  margin-bottom: 1rem;
+}
+.med-info-banner em { color: #334155; }
+
+/* Toque turquesa en sliders y checkboxes para quitar el gris apagado */
+.med-shell .irs--shiny .irs-bar,
+.med-shell .irs--shiny .irs-single {
+  background-color: #0d9488;
+  border-color: #0d9488;
+}
+.med-shell .irs--shiny .irs-handle {
+  border: 2px solid #0d9488;
+}
+.med-shell .form-check-input:checked {
+  background-color: #0d9488;
+  border-color: #0d9488;
+}
+
+/* Inputs proporcionales */
+.med-shell .shiny-input-container:not(.shiny-input-container-inline) {
+  max-width: 420px;
+}
+.med-shell .form-control, .med-shell .form-select {
+  min-height: 36px;
+  max-height: 42px;
+  border-color: #cbd5e1;
+  border-radius: 8px;
+}
+.med-shell .form-control:focus, .med-shell .form-select:focus {
+  border-color: #0d9488;
+  box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.16);
+}
+.med-shell textarea.form-control {
+  max-height: 140px;
+  max-width: 620px;
+}
+
+/* BOTONES PROPORCIONALES (mínimos y máximos estrictos) */
+.btn.btn-med-success,
+.btn.btn-med-info,
+.btn.btn-med-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  width: auto;
+  border-radius: 8px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, transform 0.1s ease;
+}
+
+/* Verde: afirmar / guardar */
+.btn.btn-med-success {
+  min-width: 160px;
+  max-width: 280px;
+  min-height: 38px;
+  max-height: 44px;
+  padding: 0.45rem 1.1rem;
+  background-color: #15803d;
+  border: 1px solid #15803d;
+  color: #ffffff !important;
+  font-size: 0.9rem;
+}
+.btn.btn-med-success:hover { background-color: #166534; }
+
+/* Azul: información / consultar datos */
+.btn.btn-med-info {
+  min-width: 140px;
+  max-width: 250px;
+  min-height: 34px;
+  max-height: 40px;
+  padding: 0.4rem 0.95rem;
+  background-color: #eff6ff;
+  border: 1px solid #93c5fd;
+  color: #1d4ed8 !important;
+  font-size: 0.87rem;
+}
+.btn.btn-med-info:hover { background-color: #dbeafe; }
+
+/* Rojo: salir / denegar (compacto y bien visible sobre la cabecera) */
+.btn.btn-med-danger {
+  min-width: 78px;
+  max-width: 115px;
+  min-height: 30px;
+  max-height: 36px;
+  padding: 0.25rem 0.8rem;
+  background-color: #fff1f2;
+  border: 1px solid #fecdd3;
+  color: #b91c1c !important;
+  font-size: 0.84rem;
+}
+.btn.btn-med-danger:hover {
+  background-color: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff !important;
+}
+"
+
+ui <- page_fluid(
+  theme = bs_theme(version = 5, preset = "flatly"),
+  tags$head(tags$style(HTML(paste(auth_css, med_css)))),
+  uiOutput("root")
+)
 
 # ---------- 8. Servidor ---------------------------------------------
 server <- function(input, output, session) {
   rv <- reactiveValues(user = NULL, tick = 0)
   note <- function(...) showNotification(..., session = session)
   
-  output$root   <- renderUI(if (is.null(rv$user)) auth_ui else main_ui(rv$user$role))
+  output$root <- renderUI(if (is.null(rv$user)) auth_ui else main_ui(rv$user$role))
   output$whoami <- renderText(paste0(rv$user$nom %||% rv$user$username, " (", rv$user$role, ")"))
   
   # ---- registre / login / recuperació / termes
@@ -1767,7 +1298,7 @@ server <- function(input, output, session) {
   observe({
     req(rv$user, rv$user$role == "sanitari"); rv$tick
     p <- q("SELECT u.id, u.username, u.nom FROM users u JOIN profile p ON p.user_id = u.id
-            WHERE p.sanitari_id = ? AND u.terms_at IS NOT NULL", rv$user$id)
+    WHERE p.sanitari_id = ? AND u.terms_at IS NOT NULL", rv$user$id)
     updateSelectInput(session, "pat_sel", choices = setNames(p$id, ifelse(is.na(p$nom) | p$nom == "", p$username, p$nom)),
                       selected = isolate(input$pat_sel))   # no perdre el pacient seleccionat
   })
@@ -1802,7 +1333,6 @@ server <- function(input, output, session) {
       updateTextAreaInput(session, "antecedents", value = p$antecedents)
     }
   })
-  # s'executa després que el formulari s'hagi dibuixat, perquè els updates arribin a inputs existents
   observeEvent(rv$user$id, {
     if (identical(rv$user$role, "pacient")) session$onFlushed(load_profile, once = TRUE)
   })
@@ -1810,13 +1340,13 @@ server <- function(input, output, session) {
     g <- if (nzchar(input$localitat)) geocode(input$localitat) else NULL
     ex("INSERT INTO profile (user_id, altura, edat, sexe, pes, localitat, lat, lon, tipus_em, anys_dx,
                              antecedents, genetica, sens_calor, sanitari_id)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT (user_id) DO UPDATE SET altura = EXCLUDED.altura, edat = EXCLUDED.edat,
-          sexe = EXCLUDED.sexe, pes = EXCLUDED.pes, localitat = EXCLUDED.localitat,
-          lat = EXCLUDED.lat, lon = EXCLUDED.lon, tipus_em = EXCLUDED.tipus_em,
-          anys_dx = EXCLUDED.anys_dx, antecedents = EXCLUDED.antecedents,
-          genetica = EXCLUDED.genetica, sens_calor = EXCLUDED.sens_calor,
-          sanitari_id = EXCLUDED.sanitari_id",
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT (user_id) DO UPDATE SET altura = EXCLUDED.altura, edat = EXCLUDED.edat,
+    sexe = EXCLUDED.sexe, pes = EXCLUDED.pes, localitat = EXCLUDED.localitat,
+    lat = EXCLUDED.lat, lon = EXCLUDED.lon, tipus_em = EXCLUDED.tipus_em,
+    anys_dx = EXCLUDED.anys_dx, antecedents = EXCLUDED.antecedents,
+    genetica = EXCLUDED.genetica, sens_calor = EXCLUDED.sens_calor,
+    sanitari_id = EXCLUDED.sanitari_id",
        rv$user$id, input$altura, as.integer(input$edat), input$sexe, input$pes, input$localitat,
        g$lat %||% NA_real_, g$lon %||% NA_real_, input$tipus_em, as.integer(input$anys_dx),
        input$antecedents, input$genetica, as.integer(input$sens_calor),
@@ -1825,8 +1355,11 @@ server <- function(input, output, session) {
     note(if (is.null(g) && nzchar(input$localitat))
       "Perfil desat (no s'ha pogut geolocalitzar la localitat)." else "Perfil desat.")
   })
-  sens_calor <- reactive({ rv$tick; v <- q("SELECT sens_calor FROM profile WHERE user_id = ?", rv$user$id)$sens_calor
-  if (length(v)) v else 0 })
+  sens_calor <- reactive({
+    rv$tick
+    v <- q("SELECT sens_calor FROM profile WHERE user_id = ?", rv$user$id)$sens_calor
+    if (length(v)) v else 0
+  })
   user_loc <- function() q("SELECT lat, lon FROM profile WHERE user_id = ?", rv$user$id)
   
   # ---- ambient
@@ -1996,18 +1529,73 @@ server <- function(input, output, session) {
   })
   output$p_time <- renderPlot({
     d <- daily_r(); validate(need(nrow(d) >= 2, "Calen almenys 2 registres."))
-    ggplot(d, aes(data)) + geom_line(aes(y = reportat, colour = "Reportat"), linewidth = 1) +
-      geom_line(aes(y = pred, colour = "Previst"), linetype = "dashed") +
-      labs(x = NULL, y = "Malestar (0-10)", colour = NULL) + theme_minimal(base_size = 13) +
-      theme(legend.position = "bottom")
+    ggplot(d, aes(data)) +
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = 0,   ymax = 3.5, fill = COL$good_bg, alpha = .6) +
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = 3.5, ymax = 6.5, fill = COL$mid_bg,  alpha = .6) +
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = 6.5, ymax = 10,  fill = COL$bad_bg,  alpha = .6) +
+      geom_line(aes(y = pred, colour = "Previst", linetype = "Previst"), linewidth = .8) +
+      geom_line(aes(y = reportat, colour = "Reportat", linetype = "Reportat"), linewidth = 1.1) +
+      geom_point(aes(y = reportat, colour = "Reportat"), size = 2) +
+      scale_colour_manual(values = c(Reportat = COL$brand, Previst = COL$muted)) +
+      scale_linetype_manual(values = c(Reportat = "solid", Previst = "22")) +
+      scale_y_continuous(limits = c(0, 10), breaks = seq(0, 10, 2)) +
+      scale_x_date(date_labels = "%d/%m") +
+      labs(x = NULL, y = "Malestar (0-10)", colour = NULL, linetype = NULL) +
+      theme_ms(13)
   })
+  
   output$p_drivers <- renderPlot({
     m <- model_r()$m[-1]
-    df <- data.frame(f = FEATS[-1], Personalitzat = m, Defecte = BETA0[-1]) |> pivot_longer(-f)
-    ggplot(df, aes(reorder(f, value), value, fill = name)) +
-      geom_col(position = "dodge") + coord_flip() +
-      labs(x = NULL, y = "Efecte sobre el malestar (punts per unitat)", fill = NULL) +
-      theme_minimal(base_size = 12) + theme(legend.position = "bottom")
+    df <- data.frame(f = FEATS[-1], pers = m, def = BETA0[-1]) |>
+      mutate(dir = ifelse(pers > 0, "Empitjora", "Ajuda"))
+    ggplot(df, aes(reorder(f, pers), pers, fill = dir)) +
+      geom_hline(yintercept = 0, colour = COL$muted) +
+      geom_col(width = .65) +
+      geom_point(aes(y = def, shape = "Valor inicial"), colour = COL$ink, size = 2.5) +
+      scale_fill_manual(values = c(Empitjora = COL$worse, Ajuda = COL$better)) +
+      scale_shape_manual(values = 18) +
+      coord_flip() +
+      labs(x = NULL, y = "Efecte sobre el malestar (punts per unitat)", fill = NULL, shape = NULL) +
+      theme_ms(12) +
+      theme(panel.grid.major.x = element_line(colour = COL$grid), panel.grid.major.y = element_blank())
+  })
+  
+  output$p_cal <- renderPlot({
+    d <- daily_r(); validate(need(nrow(d) >= 7, "Calen almenys 7 registres."))
+    d <- d |> mutate(
+      setm = as.Date(cut(data, "week", start.on.monday = TRUE)),
+      dia  = factor(format(data, "%u"), levels = 7:1,
+                    labels = c("Dg", "Ds", "Dv", "Dj", "Dc", "Dt", "Dl")))
+    ggplot(d, aes(setm, dia, fill = reportat)) +
+      geom_tile(width = 6, height = .9, colour = "white") +
+      scale_fill_gradientn(colours = c("#FFF7E6", "#FDC470", "#E8710A", "#B42318"),
+                           limits = c(0, 10), name = "Malestar") +
+      scale_x_date(date_labels = "%d/%m") +
+      labs(x = "Setmana (dilluns)", y = NULL) +
+      theme_ms(12) + theme(panel.grid = element_blank())
+  })
+  
+  output$p_factors <- renderPlot({
+    d <- daily_r(); validate(need(nrow(d) >= 5, "Calen almenys 5 registres."))
+    d |>
+      select(reportat, `Son (h)` = son, `Estrès` = estres,
+             `Activitat (min)` = activitat, `Temp. (°C)` = temp) |>
+      pivot_longer(-reportat) |>
+      ggplot(aes(value, reportat)) +
+      geom_point(colour = COL$brand, alpha = .45, size = 1.8) +
+      geom_smooth(method = "lm", formula = y ~ x, se = FALSE, colour = COL$worse, linewidth = 1) +
+      facet_wrap(~name, scales = "free_x", nrow = 1) +
+      labs(x = NULL, y = "Malestar") + theme_ms(11)
+  })
+  
+  output$p_exp <- renderPlot({
+    e <- exp_r(); validate(need(nrow(e) > 0, "Sense despeses registrades."))
+    e |> mutate(mes = substr(data, 1, 7)) |>
+      ggplot(aes(mes, quantitat, fill = categoria)) +
+      geom_col(width = .7) +
+      scale_fill_manual(values = setNames(CAT_PAL, CATS)) +
+      scale_y_continuous(labels = scales::label_number(suffix = " €")) +
+      labs(x = NULL, y = NULL, fill = NULL) + theme_ms(12)
   })
   output$plain <- renderUI({
     m <- model_r()$m[-1]; names(m) <- FEATS[-1]
@@ -2022,12 +1610,6 @@ server <- function(input, output, session) {
     if (ci$n == 0) return(p("Encara no hi ha prediccions de demà avaluades."))
     p(sprintf("Prediccions avaluades: %d · error absolut mitjà: %.1f punts · biaix corregit: %+.2f · exactitud percebuda per l'usuari: %s",
               ci$n, ci$mae, ci$bias, if (is.na(ci$rating)) "—" else sprintf("%.1f/5", ci$rating)))
-  })
-  output$p_exp <- renderPlot({
-    e <- exp_r(); validate(need(nrow(e) > 0, "Sense despeses registrades."))
-    e |> mutate(mes = substr(data, 1, 7)) |>
-      ggplot(aes(mes, quantitat, fill = categoria)) + geom_col() +
-      labs(x = NULL, y = "€", fill = NULL) + theme_minimal(base_size = 12)
   })
   output$t_daily <- renderDT({
     d <- daily_r() |> arrange(desc(data)) |> head(30) |>
@@ -2082,21 +1664,33 @@ server <- function(input, output, session) {
     content = function(file) { is_res(); write.csv(rs_f(), file, row.names = FALSE) })
   output$rs_plot_out <- renderPlot({
     is_res(); d <- rs_f(); validate(need(nrow(d) > 0, "Sense dades compartides."))
-    th <- theme_minimal(base_size = 13)
+    th <- theme_ms(13)
     switch(input$rs_plot,
-           sexe  = ggplot(d, aes(sexe, reportat)) + geom_boxplot() + labs(x = "Sexe biològic", y = "Malestar") + th,
-           temp  = ggplot(d, aes(temp, reportat)) + geom_point(alpha = .4) +
-             geom_smooth(method = "loess", formula = y ~ x) + labs(x = "Temperatura (°C)", y = "Malestar") + th,
-           son   = ggplot(d, aes(son, reportat)) + geom_point(alpha = .4) +
-             geom_smooth(method = "loess", formula = y ~ x) + labs(x = "Hores de son", y = "Malestar") + th,
-           em    = ggplot(d, aes(tipus_em, reportat)) + geom_boxplot() + labs(x = "Tipus d'EM", y = "Malestar") + th,
-           calib = ggplot(d, aes(pred, reportat)) + geom_point(alpha = .4) + geom_abline(linetype = "dashed") +
-             labs(x = "Previst", y = "Reportat") + th,
-           cor   = {
+           sexe = ggplot(d, aes(sexe, reportat)) +
+             geom_jitter(width = .15, alpha = .25, colour = COL$brand) +
+             geom_boxplot(fill = NA, colour = COL$ink, outlier.shape = NA, width = .5) +
+             labs(x = "Sexe biològic", y = "Malestar") + th,
+           temp = ggplot(d, aes(temp, reportat)) + geom_point(alpha = .35, colour = COL$brand) +
+             geom_smooth(method = "loess", formula = y ~ x, colour = COL$worse, fill = COL$worse, alpha = .15) +
+             labs(x = "Temperatura (°C)", y = "Malestar") + th,
+           son = ggplot(d, aes(son, reportat)) + geom_point(alpha = .35, colour = COL$brand) +
+             geom_smooth(method = "loess", formula = y ~ x, colour = COL$worse, fill = COL$worse, alpha = .15) +
+             labs(x = "Hores de son", y = "Malestar") + th,
+           em = ggplot(d, aes(tipus_em, reportat)) +
+             geom_jitter(width = .15, alpha = .25, colour = COL$brand) +
+             geom_boxplot(fill = NA, colour = COL$ink, outlier.shape = NA, width = .5) +
+             labs(x = "Tipus d'EM", y = "Malestar") + th,
+           calib = ggplot(d, aes(pred, reportat)) + geom_point(alpha = .35, colour = COL$brand) +
+             geom_abline(linetype = "dashed", colour = COL$muted) +
+             coord_equal(xlim = c(0, 10), ylim = c(0, 10)) + labs(x = "Previst", y = "Reportat") + th,
+           cor = {
              cm <- suppressWarnings(cor(select(d, where(is.numeric)), use = "pairwise.complete.obs"))
-             ggplot(as.data.frame(as.table(cm)), aes(Var1, Var2, fill = Freq)) + geom_tile() +
-               scale_fill_gradient2(limits = c(-1, 1)) + labs(x = NULL, y = NULL, fill = "r") + th +
-               theme(axis.text.x = element_text(angle = 45, hjust = 1))
+             ggplot(as.data.frame(as.table(cm)), aes(Var1, Var2, fill = Freq)) +
+               geom_tile(colour = "white") +
+               geom_text(aes(label = sprintf("%.1f", Freq)), size = 3, na.rm = TRUE) +
+               scale_fill_gradient2(low = COL$better, mid = "white", high = COL$worse, limits = c(-1, 1)) +
+               labs(x = NULL, y = NULL, fill = "r") + th +
+               theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
            })
   })
   rs_fit <- reactive({
@@ -2120,5 +1714,3 @@ server <- function(input, output, session) {
 }
 
 shinyApp(ui, server)
-
-
