@@ -1,0 +1,7 @@
+.Renviron
+.env
+*.sqlite
+rsconnect/
+.Rproj.user/
+.Rhistory
+.RData
