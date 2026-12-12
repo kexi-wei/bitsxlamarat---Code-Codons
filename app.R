@@ -31,6 +31,7 @@ library(DT)
 library(jsonlite) 
 library(httr2)
 
+if (file.exists(".Renviron")) readRenviron(".Renviron")
 
 `%||%` <- function(a, b) if (is.null(a) || length(a) == 0 || (length(a) == 1 && is.na(a))) b else a
 
