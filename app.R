@@ -888,7 +888,7 @@ main_ui <- function(role) {
             sliderInput("estres_d", "Estrès esperat (0-10)", 0, 10, 4),
             numericInput("act_d", "Activitat prevista (minuts)", 30, 0, 300),
             numericInput("cig_d", "Cigarretes previstes", 0, 0, 80),
-            checkboxInput("cont_malalt", "Espero seguir amb la malaltia marcada a «Avui»"),
+            checkboxInput("cont_malalt", "Espero seguir amb la malaltia marcada a «Avui» (refredat/febre/infecció)"),
             checkboxInput("canvi_d", "Canvi de localitat demà"),
             conditionalPanel(
               "input.canvi_d",
