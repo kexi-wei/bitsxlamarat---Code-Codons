@@ -85,24 +85,24 @@ onStop(function() {
 # el seu rol i la informació necessària per gestionar el compte.
 
 
-dbExecute(con, "CREATE TABLE IF NOT EXISTS users (
 
 dbExecute(con, "
-          CREATE TABLE IF NOT EXISTS users (
-            id SERIAL PRIMARY KEY,
-            username TEXT UNIQUE,
-            email TEXT UNIQUE,
-            nom TEXT,
-            pw TEXT,
-            role TEXT,
-            colegiat TEXT,
-            terms_at TEXT,
-            share_stats INTEGER DEFAULT 0,
-            reset_hash TEXT,
-            reset_expires DOUBLE PRECISION,
-            reset_tries INTEGER DEFAULT 0
-          )
-          ")
+  CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    username TEXT UNIQUE,
+    email TEXT UNIQUE,
+    nom TEXT,
+    pw TEXT,
+    role TEXT,
+    colegiat TEXT,
+    terms_at TEXT,
+    share_stats INTEGER DEFAULT 0,
+    reset_hash TEXT,
+    reset_expires DOUBLE PRECISION,
+    reset_tries INTEGER DEFAULT 0
+  )
+")
+
 
 
 # Aquesta taula guarda la informació del perfil de cada usuari,
