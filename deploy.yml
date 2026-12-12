@@ -1,0 +1,44 @@
+name: Desplega a shinyapps.io
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+
+      - name: Llibreries del sistema
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev libsodium-dev libcurl4-openssl-dev libssl-dev
+
+      - name: Paquets de R
+        run: |
+          Rscript -e 'install.packages(c("rsconnect","shiny","bslib","DBI","RPostgres","pool","sodium","dplyr","tidyr","ggplot2","DT","jsonlite","httr2","lme4","emayili"))'
+
+      - name: Desplega
+        env:
+          SHINYAPPS_ACCOUNT: ${{ secrets.SHINYAPPS_ACCOUNT }}
+          SHINYAPPS_TOKEN: ${{ secrets.SHINYAPPS_TOKEN }}
+          SHINYAPPS_SECRET: ${{ secrets.SHINYAPPS_SECRET }}
+          SHINYAPPS_APPNAME: ${{ secrets.SHINYAPPS_APPNAME }}
+          PGHOST: ${{ secrets.PGHOST }}
+          PGPORT: ${{ secrets.PGPORT }}
+          PGDATABASE: ${{ secrets.PGDATABASE }}
+          PGUSER: ${{ secrets.PGUSER }}
+          PGPASSWORD: ${{ secrets.PGPASSWORD }}
+          MSAPP_SALT: ${{ secrets.MSAPP_SALT }}
+          MSAPP_RESEARCHER_CODE: ${{ secrets.MSAPP_RESEARCHER_CODE }}
+          MSAPP_TZ: ${{ secrets.MSAPP_TZ }}
+          MSAPP_SMTP_HOST: ${{ secrets.MSAPP_SMTP_HOST }}
+          MSAPP_SMTP_PORT: ${{ secrets.MSAPP_SMTP_PORT }}
+          MSAPP_SMTP_USER: ${{ secrets.MSAPP_SMTP_USER }}
+          MSAPP_SMTP_PASS: ${{ secrets.MSAPP_SMTP_PASS }}
+          MSAPP_SMTP_FROM: ${{ secrets.MSAPP_SMTP_FROM }}
+        run: Rscript deploy.R
