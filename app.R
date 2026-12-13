@@ -1,5 +1,5 @@
 # ============================================================
-#  MS Companion v2 – prototip Shiny per predir el malestar en
+#  AvisEM – prototip Shiny per predir el malestar en
 #  esclerosi múltiple (EM).
 #  PROTOTIP DE RECERCA / DOCENT: els coeficients per defecte NO
 #  estan validats clínicament i l'app NO és un producte sanitari.
@@ -177,6 +177,19 @@ dbExecute(con, "ALTER TABLE notes ADD COLUMN IF NOT EXISTS seen INTEGER DEFAULT 
 
 dbExecute(con, "ALTER TABLE daily ADD COLUMN IF NOT EXISTS nova_localitat TEXT")
 
+for (s in c(
+  "ALTER TABLE users ADD COLUMN IF NOT EXISTS reg_code TEXT",
+  "ALTER TABLE users ADD COLUMN IF NOT EXISTS reg_expires DOUBLE PRECISION",
+  "ALTER TABLE profile ADD COLUMN IF NOT EXISTS pais TEXT",
+  "ALTER TABLE daily ADD COLUMN IF NOT EXISTS tmax DOUBLE PRECISION",
+  "ALTER TABLE daily ADD COLUMN IF NOT EXISTS tmin DOUBLE PRECISION",
+  "ALTER TABLE daily ADD COLUMN IF NOT EXISTS sol_pct DOUBLE PRECISION",
+  "ALTER TABLE daily ADD COLUMN IF NOT EXISTS toca_sol INTEGER",
+  "ALTER TABLE forecasts ADD COLUMN IF NOT EXISTS canvi_plan INTEGER",
+  "ALTER TABLE forecasts ADD COLUMN IF NOT EXISTS canvi_detall TEXT",
+  "CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER, expires DOUBLE PRECISION)"
+)) dbExecute(con, s)
+
 # ADAPTAR LES CONSULTES AL FORMAT DE POSTGRESQL
 
 .pg <- function(sql) {
@@ -240,19 +253,19 @@ ex <- function(sql, ...) {
 # ---------- 2. Model: regressió lineal bayesiana ---------------------
 FEATS <- c("Intercepció", "Son (h vs 7,5)", "Estrès (0-10)", "Activitat (vs 30 min)",
            "Tabac (per 10 cigarretes)", "Refredat (per nivell)", "Febre (per °C > 37)",
-           "Infecció (per nivell)", "Canvi de localitat", "Calor (> 24 °C)",
+           "Infecció (per nivell)", "Canvi de localitat", "Diferència tèrmica (> 5 °C)",
            "Humitat (vs 50 %)", "PM2.5 (per 10 µg/m³ > 10)")
 BETA0 <- c(3.0, -0.5, 0.35, -0.4, 0.5, 0.4, 1.0, 0.7, 0.3, 0.6, 0.2, 0.15)
 if (file.exists("prior_betas.csv")) {
   pb <- read.csv("prior_betas.csv", stringsAsFactors = FALSE)
-  if (all(FEATS %in% pb$feature)) BETA0 <- pb$beta[match(FEATS, pb$feature)]
+  if (all(FEATS %in% pb$feature))BETA0<-pb$beta[match(FEATS, pb$feature)]
 }
 
 claus <- c("intercept", "son", "estres", "activitat", "tabac", "refredat",
            "febre", "infeccio", "canvi_loc", "calor", "humitat", "pm25")
 if (dbExistsTable(con, "prior_betas")) {
   pb <- dbGetQuery(con, "SELECT key, beta FROM prior_betas")
-  if (all(claus %in% pb$key)) BETA0 <- pb$beta[match(claus, pb$key)]
+  if (all(claus %in% pb$key))BETA0<-pb$beta[match(claus, pb$key)]
 }
 
 P0       <- 4     # precisió del prior (1/0.5^2)
@@ -264,7 +277,7 @@ make_x <- function(son, estres, activitat, cigarretes, refredat, febre_temp, inf
   mult <- if (isTRUE(as.logical(sens_calor))) 1.5 else 0.5   # fenomen d'Uhthoff
   c(1, son - 7.5, estres, (activitat - 30) / 30, min(cigarretes, 40) / 10,
     refredat, max((febre_temp %||% 37) - 37, 0), infeccio,
-    as.numeric(canvi_loc), max(temp - 24, 0) / 5 * mult, (humitat - 50) / 20,
+    as.numeric(canvi_loc), max(temp - 5, 0) / 5 * mult, (humitat - 50) / 20,
     max(pm25 - 10, 0) / 10)
 }
 
@@ -291,18 +304,18 @@ get_model <- function(uid) {
   r <- q("SELECT * FROM model WHERE user_id = ?", uid)
   e <- q("SELECT pred, reportat FROM daily WHERE user_id = ? AND pred IS NOT NULL AND reportat IS NOT NULL
 ORDER BY data DESC LIMIT 20", uid)
-  s2 <- (2 * SIGMA2 + sum((e$reportat - e$pred)^2)) / (2 + nrow(e))
+  s2 <- (2 * SIGMA2 + sum((e$reportat-e$pred)^2)) / (2 + nrow(e))
   if (nrow(r) == 0) {
     sx <- q("SELECT sexe FROM profile WHERE user_id = ?", uid)$sexe
     return(list(m = prior_mean(if (length(sx)) sx else NA), P = diag(P0, length(BETA0)), n = 0L, s2 = s2))
   }
-  list(m = fromJSON(r$m), P = matrix(fromJSON(r$prec), length(BETA0)), n = r$n, s2 = s2)
+  list(m = fromJSON(r$m),P=matrix(fromJSON(r$prec), length(BETA0)), n = r$n, s2 = s2)
 }
 
 update_model <- function(uid, x, y) {
   mod <- get_model(uid)
   P1 <- mod$P + tcrossprod(x) / SIGMA2
-  m1 <- solve(P1, mod$P %*% mod$m + x * y / SIGMA2)
+  m1 <- solve(P1, mod$P%*%mod$m + x * y / SIGMA2)
   ex("INSERT INTO model (user_id, m, prec, n) VALUES (?,?,?,?)
 ON CONFLICT (user_id) DO UPDATE SET m = EXCLUDED.m, prec = EXCLUDED.prec, n = EXCLUDED.n", uid,
      as.character(toJSON(as.numeric(m1), digits = NA)),
@@ -311,28 +324,28 @@ ON CONFLICT (user_id) DO UPDATE SET m = EXCLUDED.m, prec = EXCLUDED.prec, n = EX
 
 predict_mod <- function(mod, x) {
   mu <- sum(mod$m * x)
-  v  <- (mod$s2 %||% SIGMA2) + as.numeric(t(x) %*% solve(mod$P, x))
+  v  <- (mod$s2%||%SIGMA2)+as.numeric(t(x)%*%solve(mod$P, x))
   list(mu = min(max(mu, 0), 10), sd = sqrt(v))
 }
 
 # Calibratge de les prediccions "de demà" amb el que l'usuari va reportar després
 calib_info <- function(uid) {
   f <- q("SELECT pred_raw, reportat, rating, direccio FROM forecasts
-WHERE user_id = ? AND reportat IS NOT NULL ORDER BY target_date DESC LIMIT 30", uid)
+WHERE user_id = ? AND reportat IS NOT NULL AND COALESCE(canvi_plan, 0) = 0 ORDER BY target_date DESC LIMIT 30", uid)
   n <- nrow(f)
   if (n == 0) return(list(bias = 0, rmse = NA_real_, mae = NA_real_, rating = NA_real_, n = 0))
-  r <- f$reportat - f$pred_raw
+  r <- f$reportat-f$pred_raw
   w <- 0.9^(seq_len(n) - 1)                         # més pes als dies recents
   list(bias = sum(w * r) / (sum(w) + 3),            # contracció cap a 0 amb poques dades
        rmse = sqrt(mean(r^2)), mae = mean(abs(r)),
-       rating = if (any(!is.na(f$rating))) mean(f$rating, na.rm = TRUE) else NA_real_, n = n)
+       rating = if (any(!is.na(f$rating)))mean(f$rating, na.rm = TRUE) else NA_real_, n = n)
 }
 
 forecast_for <- function(uid, x) {
   pr <- predict_mod(get_model(uid), x)
   ci <- calib_info(uid)
-  mu <- min(max(pr$mu + ci$bias, 0), 10)
-  sd <- if (ci$n >= 5) max(pr$sd, ci$rmse) else pr$sd * 1.15  # les entrades de demà són planificades
+  mu <- min(max(pr$mu+ci$bias, 0), 10)
+  sd <- if (ci$n>=5)max(pr$sd, ci$rmse) else pr$sd * 1.15  # les entrades de demà són planificades
   list(mu = mu, sd = sd, raw = pr$mu, ci = ci)
 }
 
@@ -369,7 +382,8 @@ geocode <- function(city) {
     
     list(
       lat = resposta$results[[1]]$latitude,
-      lon = resposta$results[[1]]$longitude
+      lon = resposta$results[[1]]$longitude,
+      pais = resposta$results[[1]]$country_code
     )
   }, error = function(e) {
     return(NULL)
@@ -384,7 +398,9 @@ fetch_env <- function(lat, lon) {
       req_url_query(
         latitude = lat,
         longitude = lon,
-        current = "temperature_2m,relative_humidity_2m,surface_pressure"
+        current = "temperature_2m,relative_humidity_2m,surface_pressure",
+        daily = "temperature_2m_max,temperature_2m_min,sunshine_duration,daylight_duration",
+        timezone = "auto", forecast_days = 1
       ) |>
       req_timeout(8) |>
       req_perform() |>
@@ -405,6 +421,9 @@ fetch_env <- function(lat, lon) {
     }, error = function(e) NULL)
     
     list(
+      tmax = num(resposta_meteo$daily$temperature_2m_max)[1],
+      tmin = num(resposta_meteo$daily$temperature_2m_min)[1],
+      sol = round(100 * num(resposta_meteo$daily$sunshine_duration)[1] / num(resposta_meteo$daily$daylight_duration)[1]),
       temp = resposta_meteo$current$temperature_2m,
       hum = resposta_meteo$current$relative_humidity_2m,
       pres = resposta_meteo$current$surface_pressure,
@@ -479,6 +498,7 @@ fetch_env_tomorrow <- function(lat, lon) {
     }
     
     list(
+      tmin = min(temperatures, na.rm = TRUE),
       temp = max(temperatures, na.rm = TRUE),
       hum = mean(humitats, na.rm = TRUE),
       pm25 = pm25
@@ -532,7 +552,7 @@ valid_email <- function(x) grepl("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]
 
 san_choices <- function() {
   s <- q("SELECT id, nom, username FROM users WHERE role = 'sanitari' AND terms_at IS NOT NULL ORDER BY nom")
-  lab <- ifelse(is.na(s$nom) | s$nom == "", s$username, paste0(s$nom, " (", s$username, ")"))
+  lab <- ifelse(is.na(s$nom)|s$nom == "", s$username,paste0(s$nom, " (", s$username, ")"))
   c("— Cap sanitari assignat —" = "", setNames(s$id, lab))
 }
 
@@ -559,7 +579,7 @@ COL <- list(
 )
 CAT_PAL <- c("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#999999")
 
-sev_col <- function(x) if (x < 3.5) COL$good else if (x < 6.5) COL$mid else COL$bad
+sev_col <- function(x) if (x < 3.5) COL$good else if (x<6.5)COL$mid else COL$bad
 
 sev_emoji <- function(x) if (x < 3.5) "😊" else if (x < 6.5) "😐" else "😣"
 
@@ -577,6 +597,33 @@ theme_ms <- function(base = 12) {
     )
 }
 
+# (10) Missatges informatius en lloc d'errors
+segur <- function(msg, f) tryCatch(f(),
+  shiny.silent.error = function(e) stop(e),
+  error = function(e) { message(msg, " | ", conditionMessage(e)); validate(need(FALSE, msg)) })
+plot_segur <- function(msg, f) renderPlot(segur(msg, function() {
+  p <- f(); if (inherits(p, "ggplot")) print(p) }))
+dt_segur <- function(msg, f) DT::renderDT(segur(msg, f))
+
+# (3, 15) Sessió i tecla Enter
+extra_js <- "
+$(document).on('shiny:connected', function() {
+  Shiny.setInputValue('saved_token', localStorage.getItem('msapp_token') || '', {priority:'event'});
+});
+Shiny.addCustomMessageHandler('save_token', function(t){ localStorage.setItem('msapp_token', t); });
+Shiny.addCustomMessageHandler('clear_token', function(x){ localStorage.removeItem('msapp_token'); });
+$(document).on('keydown', '#li_user, #li_pw', function(e) {
+  if (e.key === 'Enter') { $('#li_user, #li_pw').trigger('change');
+    setTimeout(function(){ $('#li_go').click(); }, 150); }
+});
+"
+# (10, 11) CSS
+extra_css <- "
+.shiny-output-error-validation { color:#0f172a !important; }
+.sel-bar { display:flex; gap:.75rem; align-items:flex-end; flex-wrap:wrap;
+           position:relative; z-index:50; overflow:visible; margin-bottom:1rem; }
+"
+
 # ---------- 7. UI ---------------------------------------------------
 auth_ui <- div(
   class = "auth-bg",
@@ -585,7 +632,7 @@ auth_ui <- div(
     div(
       class = "auth-brand",
       div(class = "auth-logo", "MS"),
-      h3("MS Companion", class = "auth-title"),
+      h3("AvisEM", class = "auth-title"),
       p("Seguiment personalitzat de l'esclerosi múltiple", class = "auth-subtitle")
     ),
     navset_pill(
@@ -605,11 +652,12 @@ auth_ui <- div(
           class = "auth-pane",
           radioButtons(
             "rg_role", "Sóc…",
-            c("Sanitari" = "sanitari", "Investigador" = "investigador"),
+            c("Pacient" = "pacient", "Sanitari" = "sanitari", "Investigador" = "investigador"),
             inline = TRUE
           ),
-          textInput("rg_nom", "Nom i cognoms", width = "100%"),
-          textInput("rg_user", "Nom d'usuari", width = "100%"),
+          conditionalPanel("input.rg_role != 'pacient'", textInput("rg_nom", "Nom i cognoms", width = "100%"),
+            textInput("rg_user", "Nom d'usuari", width = "100%")),
+          conditionalPanel("input.rg_role == 'pacient'", textInput("rg_reg", "Codi de registre", width = "100%")),
           textInput("rg_email", "Correu electrònic", width = "100%"),
           passwordInput("rg_pw", "Contrasenya (mín. 8 caràcters)", width = "100%"),
           passwordInput("rg_pw2", "Repeteix la contrasenya", width = "100%"),
@@ -672,7 +720,7 @@ main_ui <- function(role) {
     class = "med-topbar",
     div(
       class = "med-brand-group",
-      span(class = "med-app-pill", "MS Companion"),
+      span(class = "med-app-pill", "AvisEM"),
       div(
         class = "med-user-badge",
         span(class = "med-user-dot"),
@@ -685,66 +733,20 @@ main_ui <- function(role) {
   
   body <- if (role == "sanitari") {
     tagList(
-      card(
-        card_header("Selecció de pacient"),
-        selectInput("pat_sel", "Pacient assignat", choices = NULL),
-        span(class = "med-info-note", "Només es mostren els pacients que has creat tu.")
-      ),
+      div(class = "sel-bar",
+          selectInput("pat_sel", "Pacient assignat", choices = NULL),
+          actionButton("new_pat", "+ Nou pacient", class = "btn-med-success mb-3"),
+          actionButton("edit_pat", "Perfil clínic", class = "btn-med-info mb-3")),
       navset_card_tab(
         nav_panel("Estadístiques", stats_panels()),
-        nav_panel(
-          "Nou pacient",
-          layout_columns(
-            col_widths = c(4, 8),
-            card(
-              card_header("1. Compte del pacient"),
-              textInput("np_nom", "Nom i cognoms", width = "100%"),
-              textInput("np_user", "Nom d'usuari", width = "100%"),
-              textInput("np_email", "Correu electrònic", width = "100%"),
-              passwordInput("np_pw", "Contrasenya (mín. 8 caràcters)", width = "100%"),
-              passwordInput("np_pw2", "Repeteix la contrasenya", width = "100%"),
-              span(class = "med-info-note", "La contrasenya la tria el pacient a la consulta; en el primer accés haurà d'acceptar els termes i condicions.")
-            ),
-            card(
-              card_header("2. Perfil inicial (dades clíniques i demogràfiques)"),
-              layout_columns(
-                col_widths = c(4, 4, 4),
-                numericInput("altura", "Altura (cm)", NA),
-                numericInput("edat", "Edat (anys)", NA),
-                selectInput("sexe", "Sexe biològic", c("Femení", "Masculí", "Intersex / altre")),
-                numericInput("pes", "Pes (kg)", NA),
-                textInput("localitat", "Localitat habitual"),
-                selectInput("tipus_em", "Tipus d'EM", c("Desconegut", "EMRR", "EMPS", "EMPP")),
-                numericInput("anys_dx", "Anys des del diagnòstic", NA),
-                selectInput("genetica", "Predisposició genètica (HLA-DRB1*15:01)", c("Desconeguda", "Sí", "No"))
-              ),
-              checkboxInput("sens_calor", "Empitjora amb la calor (fenomen d'Uhthoff)", TRUE),
-              textAreaInput("antecedents", "Antecedents mèdics rellevants", rows = 3),
-              actionButton("save_profile", "Crea el pacient", class = "btn-med-success"),
-              span(class = "med-info-note", "En desar la localitat es calculen automàticament les coordenades.")
-            )
-          )
-        ),
-        nav_panel(
-          "Comentaris clínics",
-          layout_columns(
-            col_widths = c(5, 7),
-            card(
-              card_header("Nou comentari clínic"),
-              textAreaInput("note_txt", "Observacions", rows = 4, width = "100%"),
-              checkboxInput("note_vis", "Visible per al pacient", TRUE),
-              actionButton("note_add", "Desa el comentari", class = "btn-med-success")
-            ),
-            card(
-              card_header("Historial de comentaris"),
-              DTOutput("t_notes"),
-              actionButton("note_del", "Elimina", class = "btn-med-danger"),
-              span(class = "med-info-note", "Selecciona un comentari de la taula per eliminar-lo.")
-            )
-          )
-        )
+        nav_panel("Comentaris clínics",
+          card(textAreaInput("note_txt", "Observacions", rows = 4),
+               checkboxInput("note_vis", "Visible per al pacient", TRUE),
+               actionButton("note_add", "Desa el comentari", class = "btn-med-success")),
+          card(DTOutput("t_notes"), actionButton("note_del", "Elimina", class = "btn-med-danger")))
       )
     )
+
   } else if (role == "investigador") {
     navset_card_tab(
       nav_panel(
@@ -792,7 +794,8 @@ main_ui <- function(role) {
             card_header("1. Escenari"),
             selectInput("sim_model", "Coeficients del model", c(
               "Model inicial" = "inicial",
-              "Combinat amb pacients que comparteixen dades" = "combinat"
+              "Combinat amb pacients que comparteixen dades" = "combinat",
+              "Pacient virtual entrenat (bloc 3)" = "entrenat"
             )),
             sliderInput("sim_son", "Hores de son", 0, 12, 7, step = 0.5),
             sliderInput("sim_estres", "Estrès (0-10)", 0, 10, 4),
@@ -802,7 +805,7 @@ main_ui <- function(role) {
             numericInput("sim_feb", "Temperatura corporal (°C)", 36.5, 35, 42, 0.1),
             sliderInput("sim_inf", "Intensitat de la infecció (0-3)", 0, 3, 0),
             checkboxInput("sim_loc", "Canvi de localitat"),
-            numericInput("sim_temp", "Temperatura ambient (°C)", 20),
+            numericInput("sim_temp", "Diferència tèrmica (°C)", 8),
             numericInput("sim_hum", "Humitat (%)", 50),
             numericInput("sim_pm", "PM2.5 (µg/m³)", 10),
             checkboxInput("sim_calor", "Sensible a la calor", TRUE)
@@ -822,9 +825,9 @@ main_ui <- function(role) {
           card_header("3. Entrenament virtual d'un pacient"),
           layout_columns(
             col_widths = c(3, 3, 3, 3),
-            sliderInput("sim_dies", "Dies de registre", 5, 120, 60),
+            sliderInput("sim_dies", "Dies de registre", 5, 1095, 180),
             sliderInput("sim_soroll", "Soroll diari (σ)", 0.3, 3, 1, step = 0.1),
-            sliderInput("sim_desv", "Diferència del pacient respecte al model inicial", 0, 1.5, 0.5, step = 0.1),
+            sliderInput("sim_desv", "Quant difereix aquest pacient de la mitjana (0 = gens)", 0, 1.5, 0.5, step = 0.1),
             numericInput("sim_seed", "Llavor aleatòria", 1, 1, 9999)
           ),
           actionButton("sim_run", "Executa la simulació", class = "btn-med-success"),
@@ -875,7 +878,8 @@ main_ui <- function(role) {
             numericInput("hum_in", "Humitat (%)", 50),
             numericInput("pres_in", "Pressió (hPa)", 1013),
             numericInput("pm_in", "PM2.5 (µg/m³)", 10)
-          )
+          ),
+          uiOutput("sol_txt"), checkboxInput("toca_sol", "Avui m'ha tocat el sol")
         )
       ),
       nav_panel(
@@ -899,6 +903,7 @@ main_ui <- function(role) {
             span(class = "med-info-note mb-2", "Consulta automàtica a Open-Meteo segons la teva localitat."),
             layout_columns(
               numericInput("temp_d", "Temp. màx. (°C)", 22),
+              numericInput("tmin_d", "Temp. mín. (°C)", 15),
               numericInput("hum_d", "Humitat (%)", 50),
               numericInput("pm_d", "PM2.5 (µg/m³)", 10)
             )
@@ -923,7 +928,7 @@ main_ui <- function(role) {
             textInput("e_nota", "Nota opcional"),
             actionButton("e_add", "Afegeix despesa", class = "btn-med-success")
           ),
-          card(card_header("Previsió i historial"), uiOutput("e_forecast"), DTOutput("t_exp"))
+          card(card_header("Previsió i historial"), uiOutput("e_forecast"), uiOutput("preus"), DTOutput("t_exp"))
         )
       ),
       nav_panel("Estadístiques", stats_panels()),
@@ -1014,7 +1019,7 @@ auth_css <- "
   border-bottom-color: #2563eb;
 }
 
-/* Etiquetas e inputs */
+/* Etiquetas e input$s */
 .auth-pane .control-label,
 .auth-pane label {
   color: #334155;
@@ -1297,7 +1302,8 @@ body {
 
 ui <- page_fluid(
   theme = bs_theme(version = 5, preset = "flatly"),
-  tags$head(tags$style(HTML(paste(auth_css, med_css)))),
+  tags$head(tags$style(HTML(paste(auth_css, med_css, extra_css))),
+            tags$script(HTML(extra_js))),
   uiOutput("root")
 )
 
@@ -1306,16 +1312,30 @@ server <- function(input, output, session) {
   rv <- reactiveValues(user = NULL, tick = 0)
   note <- function(...) showNotification(..., session = session)
   
-  output$root <- renderUI(if (is.null(rv$user)) auth_ui else main_ui(rv$user$role))
-  output$whoami <- renderText(paste0(rv$user$nom %||% rv$user$username, " (", rv$user$role, ")"))
+  output$root<-renderUI(if(is.null(rv$user)) auth_ui else main_ui(rv$user$role))
+  output$whoami<-renderText(paste0(rv$user$nom%||%rv$user$username,"(",rv$user$role, ")"))
   
   # ---- registre / login / recuperació / termes
   start_session <- function(row) {
     rv$user <- as.list(row[, c("id", "username", "nom", "role", "terms_at")])
-    if (is.na(row$terms_at)) showModal(terms_modal(row$role))
+    if (is.na(row$terms_at))showModal(terms_modal(row$role))
   }
   observeEvent(input$rg_go, {
-    u <- trimws(input$rg_user); em <- tolower(trimws(input$rg_email)); nom <- trimws(input$rg_nom)
+    if (input$rg_role == "pacient") {
+      em <- tolower(trimws(input$rg_email))
+      r <- q("SELECT id FROM users WHERE reg_code = ? AND reg_expires > ?",
+             hash_tok(input$rg_reg), as.numeric(Sys.time()))
+      if (nrow(r) != 1) return(note("Codi incorrecte o caducat.", type = "error"))
+      if (!valid_email(em)) return(note("Correu no vàlid.", type = "error"))
+      if (nrow(q("SELECT 1 FROM users WHERE email = ?", em)) > 0) return(note("Aquest correu ja existeix.", type = "error"))
+      if (nchar(input$rg_pw) < 8 || input$rg_pw != input$rg_pw2)
+        return(note("Contrasenya de 8 caràcters o més, repetida igual.", type = "error"))
+      ex("UPDATE users SET email = ?, pw = ?, reg_code = NULL WHERE id = ?", em, password_store(input$rg_pw), r$id)
+      u <- q("SELECT * FROM users WHERE id = ?", r$id)
+      start_session(u); create_session(u$id)
+      return()
+    }
+    u <- trimws(input$rg_user);em<-tolower(trimws(input$rg_email)); nom <- trimws(input$rg_nom)
     role <- input$rg_role
     if (!role %in% c("sanitari", "investigador")) return(note("Els pacients no poden crear el compte: el crea el seu sanitari.", type = "error"))
     if (!nzchar(nom)) return(note("Indica el teu nom.", type = "error"))
@@ -1323,7 +1343,7 @@ server <- function(input, output, session) {
       return(note("Usuari: ≥3 caràcters (lletres, números, . _ -).", type = "error"))
     if (!valid_email(em)) return(note("Correu electrònic no vàlid.", type = "error"))
     if (nchar(input$rg_pw) < 8) return(note("La contrasenya ha de tenir ≥8 caràcters.", type = "error"))
-    if (!identical(input$rg_pw, input$rg_pw2)) return(note("Les contrasenyes no coincideixen.", type = "error"))
+    if (!identical(input$rg_pw,input$rg_pw2)) return(note("Les contrasenyes no coincideixen.", type = "error"))
     if (role == "sanitari" && !nzchar(trimws(input$rg_colegiat %||% "")))
       return(note("Indica el número de col·legiat.", type = "error"))
     if (role == "investigador") {
@@ -1334,14 +1354,16 @@ server <- function(input, output, session) {
     if (nrow(q("SELECT 1 FROM users WHERE username = ? OR email = ?", u, em)) > 0)
       return(note("Aquest usuari o correu ja existeix.", type = "error"))
     ex("INSERT INTO users (username, email, nom, pw, role, colegiat) VALUES (?,?,?,?,?,?)",
-       u, em, nom, password_store(input$rg_pw), role, trimws(input$rg_colegiat %||% ""))
-    start_session(q("SELECT * FROM users WHERE username = ?", u))
+       u, em, nom, password_store(input$rg_pw),role,trimws(input$rg_colegiat %||% ""))
+    nou <- q("SELECT * FROM users WHERE username = ?", u)
+    start_session(nou); create_session(nou$id)
   })
   observeEvent(input$li_go, {
     id <- trimws(input$li_user)
     r <- q("SELECT * FROM users WHERE username = ? OR email = ?", id, tolower(id))
-    if (nrow(r) == 1 && password_verify(r$pw, input$li_pw)) start_session(r)
-    else note("Usuari o contrasenya incorrectes.", type = "error")
+    if (nrow(r) == 1 && !is.na(r$pw) && password_verify(r$pw, input$li_pw)) {
+      start_session(r); create_session(r$id)
+    } else note("Usuari o contrasenya incorrectes.", type = "error")
   })
   observeEvent(input$fp_send, {
     em <- tolower(trimws(input$fp_email))
@@ -1350,7 +1372,7 @@ server <- function(input, output, session) {
       tok <- bin2hex(random(4))
       ex("UPDATE users SET reset_hash = ?, reset_expires = ?, reset_tries = 0 WHERE id = ?",
          hash_tok(tok), as.numeric(Sys.time()) + 1800, r$id)
-      send_mail(em, "MS Companion: codi per recuperar la contrasenya",
+      send_mail(em, "AvisEM: codi per recuperar la contrasenya",
                 paste0("El teu codi és: ", tok, "\nCaduca en 30 minuts. Si no l'has demanat tu, ignora aquest correu."))
     }
     note("Si el correu existeix, t'hem enviat un codi (caduca en 30 minuts).")   # mateixa resposta sempre
@@ -1359,30 +1381,35 @@ server <- function(input, output, session) {
     em <- tolower(trimws(input$fp_email))
     r <- q("SELECT id, reset_hash, reset_expires, reset_tries FROM users WHERE email = ?", em)
     has_tok <- nrow(r) == 1 && !is.na(r$reset_hash)
-    ok <- has_tok && r$reset_expires > as.numeric(Sys.time()) && r$reset_tries < 5
+    ok <- has_tok && r$reset_expires>as.numeric(Sys.time())&&r$reset_tries < 5
     if (has_tok) ex("UPDATE users SET reset_tries = reset_tries + 1 WHERE id = ?", r$id)
-    if (!(ok && identical(hash_tok(input$fp_code), r$reset_hash)))
+    if (!(ok && identical(hash_tok(input$fp_code),r$reset_hash)))
       return(note("Codi incorrecte o caducat.", type = "error"))
     if (nchar(input$fp_pw) < 8) return(note("La contrasenya ha de tenir ≥8 caràcters.", type = "error"))
     ex("UPDATE users SET pw = ?, reset_hash = NULL, reset_expires = NULL, reset_tries = 0 WHERE id = ?",
-       password_store(input$fp_pw), r$id)
+       password_store(input$fp_pw),r$id)
+    ex("DELETE FROM sessions WHERE user_id = ?", r$id)
     note("Contrasenya canviada. Ja pots iniciar sessió.")
   })
   observeEvent(input$terms_ok, {
     if (!isTRUE(input$acc_terms)) return(note("Cal acceptar els termes per continuar.", type = "warning"))
     ex("UPDATE users SET terms_at = ?, share_stats = ? WHERE id = ?",
        as.character(Sys.time()),
-       as.integer(rv$user$role == "pacient" && isTRUE(input$acc_share)), rv$user$id)
+       as.integer(rv$user$role == "pacient" && isTRUE(input$acc_share)),rv$user$id)
     rv$user$terms_at <- as.character(Sys.time()); removeModal()
   })
-  observeEvent(input$logout, { rv$user <- NULL })
+  observeEvent(input$logout, {
+    if (!is.null(rv$th)) ex("DELETE FROM sessions WHERE token_hash = ?", rv$th)
+    session$sendCustomMessage("clear_token", 1)
+    rv$user <- NULL; rv$env <- NULL; rv$th <- NULL
+  })
   
   # ---- pacient objectiu (el propi, o un dels assignats al sanitari)
   observe({
-    req(rv$user, rv$user$role == "sanitari"); rv$tick
+    req(rv$user,rv$user$role=="sanitari");rv$tick
     p <- q("SELECT u.id, u.username, u.nom FROM users u JOIN profile p ON p.user_id = u.id
     WHERE p.sanitari_id = ?", rv$user$id)
-    updateSelectInput(session, "pat_sel", choices = setNames(p$id, ifelse(is.na(p$nom) | p$nom == "", p$username, p$nom)),
+    updateSelectInput(session, "pat_sel", choices = setNames(p$id,ifelse(is.na(p$nom) | p$nom=="",p$username, p$nom)),
                       selected = isolate(input$pat_sel))   # no perdre el pacient seleccionat
   })
   target <- reactive({
@@ -1390,7 +1417,7 @@ server <- function(input, output, session) {
     if (rv$user$role == "sanitari") {
       req(input$pat_sel)
       ok <- q("SELECT 1 FROM profile WHERE user_id = ? AND sanitari_id = ?",
-              as.integer(input$pat_sel), rv$user$id)
+              as.integer(input$pat_sel),rv$user$id)
       req(nrow(ok) == 1)                       # un sanitari només pot veure els seus pacients
       as.integer(input$pat_sel)
     } else rv$user$id
@@ -1398,52 +1425,75 @@ server <- function(input, output, session) {
   model_r <- reactive({ rv$tick; get_model(as.integer(target())) })
   
   # ---- perfil
-  observeEvent(input$save_profile, {
-    req(rv$user$role == "sanitari")
-    u <- trimws(input$np_user); em <- tolower(trimws(input$np_email)); nom <- trimws(input$np_nom)
-    if (!nzchar(nom)) return(note("Indica el nom del pacient.", type = "error"))
-    if (nchar(u) < 3 || !grepl("^[A-Za-z0-9_.-]+$", u))
-      return(note("Usuari: ≥3 caràcters (lletres, números, . _ -).", type = "error"))
-    if (!valid_email(em)) return(note("Correu electrònic no vàlid.", type = "error"))
-    if (nchar(input$np_pw) < 8) return(note("La contrasenya ha de tenir ≥8 caràcters.", type = "error"))
-    if (!identical(input$np_pw, input$np_pw2)) return(note("Les contrasenyes no coincideixen.", type = "error"))
-    if (nrow(q("SELECT 1 FROM users WHERE username = ? OR email = ?", u, em)) > 0)
-      return(note("Aquest usuari o correu ja existeix.", type = "error"))
-    ex("INSERT INTO users (username, email, nom, pw, role) VALUES (?,?,?,?,?)",
-       u, em, nom, password_store(input$np_pw), "pacient")
-    pid <- q("SELECT id FROM users WHERE username = ?", u)$id
-    g <- if (nzchar(input$localitat)) geocode(input$localitat) else NULL
-    ex("INSERT INTO profile (user_id, altura, edat, sexe, pes, localitat, lat, lon, tipus_em, anys_dx,
-                             antecedents, genetica, sens_calor, sanitari_id)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT (user_id) DO UPDATE SET altura = EXCLUDED.altura, edat = EXCLUDED.edat,
-    sexe = EXCLUDED.sexe, pes = EXCLUDED.pes, localitat = EXCLUDED.localitat,
-    lat = EXCLUDED.lat, lon = EXCLUDED.lon, tipus_em = EXCLUDED.tipus_em,
-    anys_dx = EXCLUDED.anys_dx, antecedents = EXCLUDED.antecedents,
-    genetica = EXCLUDED.genetica, sens_calor = EXCLUDED.sens_calor,
-    sanitari_id = EXCLUDED.sanitari_id",
-       pid, input$altura, as.integer(input$edat), input$sexe, input$pes, input$localitat,
-       g$lat %||% NA_real_, g$lon %||% NA_real_, input$tipus_em, as.integer(input$anys_dx),
-       input$antecedents, input$genetica, as.integer(input$sens_calor),
-       rv$user$id)
-    updateTextInput(session, "np_nom", value = "")
-    updateTextInput(session, "np_user", value = "")
-    updateTextInput(session, "np_email", value = "")
-    updateTextInput(session, "np_pw", value = "")
-    updateTextInput(session, "np_pw2", value = "")
-    rv$tick <- rv$tick + 1
-    note(if (is.null(g) && nzchar(input$localitat))
-      "Pacient creat (no s'ha pogut geolocalitzar la localitat)." else "Pacient creat. Ja pot iniciar sessió.")
+  # (3) Sessió de 5 hores
+  create_session <- function(uid) {
+    tok <- bin2hex(random(32)); rv$th <- hash_tok(tok)
+    ex("INSERT INTO sessions VALUES (?,?,?)", rv$th, uid, as.numeric(Sys.time()) + 5 * 3600)
+    session$sendCustomMessage("save_token", tok)
+  }
+  observeEvent(input$saved_token, {
+    req(nzchar(input$saved_token))
+    h <- hash_tok(input$saved_token)
+    r <- q("SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires > ?",
+           h, as.numeric(Sys.time()))
+    if (nrow(r) == 1) { rv$th <- h; start_session(r) }
+    else session$sendCustomMessage("clear_token", 1)
   })
+  # (1, 2) Nou pacient: només nom i usuari
+  observeEvent(input$new_pat, showModal(modalDialog(title = "Nou pacient",
+    textInput("np_nom", "Nom i cognoms"), textInput("np_user", "Nom d'usuari"),
+    footer = tagList(modalButton("Tanca"), actionButton("np_go", "Genera el codi")))))
+  observeEvent(input$np_go, {
+    req(rv$user$role == "sanitari")
+    u <- trimws(input$np_user); nom <- trimws(input$np_nom)
+    if (!nzchar(nom) || !grepl("^[A-Za-z0-9_.-]{3,}$", u)) return(note("Revisa el nom i l'usuari.", type = "error"))
+    if (nrow(q("SELECT 1 FROM users WHERE username = ?", u)) > 0) return(note("Aquest usuari ja existeix.", type = "error"))
+    code <- toupper(bin2hex(random(4)))
+    ex("INSERT INTO users (username, nom, role, reg_code, reg_expires) VALUES (?,?,'pacient',?,?)",
+       u, nom, hash_tok(code), as.numeric(Sys.time()) + 7 * 86400)
+    ex("INSERT INTO profile (user_id, sanitari_id) VALUES (?,?)",
+       q("SELECT id FROM users WHERE username = ?", u)$id, rv$user$id)
+    rv$tick <- rv$tick + 1
+    showModal(modalDialog(title = "Codi de registre", h2(code),
+      p("Dona'l al pacient. Caduca en 7 dies i només es mostra ara.")))
+  })
+  # (7) Perfil clínic i localització
+  observeEvent(input$edit_pat, {
+    p <- q("SELECT * FROM profile WHERE user_id = ?", target())
+    showModal(modalDialog(title = "Perfil clínic",
+      numericInput("altura", "Altura (cm)", p$altura), numericInput("pes", "Pes (kg)", p$pes),
+      numericInput("edat", "Edat", p$edat),
+      selectInput("sexe", "Sexe biològic", c("Femení", "Masculí", "Intersex / altre"), p$sexe),
+      textInput("localitat", "Localitat (només la ciutat)", p$localitat %||% ""),
+      selectInput("tipus_em", "Tipus d'EM", c("Desconegut", "EMRR", "EMPS", "EMPP"), p$tipus_em),
+      numericInput("anys_dx", "Anys des del diagnòstic", p$anys_dx),
+      selectInput("genetica", "HLA-DRB1*15:01", c("Desconeguda", "Sí", "No"), p$genetica),
+      checkboxInput("sens_calor", "Sensible a la calor", !identical(as.integer(p$sens_calor), 0L)),
+      textAreaInput("antecedents", "Antecedents", p$antecedents %||% ""),
+      footer = tagList(modalButton("Tanca"), actionButton("save_prof", "Desa"))))
+  })
+  observeEvent(input$save_prof, {
+    g <- geocode(trimws(sub(",.*", "", input$localitat)))
+    ex("UPDATE profile SET altura=?, pes=?, edat=?, sexe=?, localitat=?, lat=?, lon=?, pais=?, tipus_em=?,
+        anys_dx=?, genetica=?, sens_calor=?, antecedents=? WHERE user_id=?",
+       input$altura, input$pes, as.integer(input$edat), input$sexe, input$localitat,
+       g$lat %||% NA_real_, g$lon %||% NA_real_, g$pais %||% NA_character_, input$tipus_em,
+       as.integer(input$anys_dx), input$genetica, as.integer(input$sens_calor), input$antecedents, target())
+    rv$tick <- rv$tick + 1; removeModal()
+    if (is.null(g)) note("Perfil desat, però no s'ha trobat la localitat.", type = "warning")
+  })
+
   observeEvent(input$open_profile, {
     pf <- q("SELECT p.*, u.nom AS sanitari FROM profile p LEFT JOIN users u ON u.id = p.sanitari_id
 WHERE p.user_id = ?", rv$user$id)
     camps <- list(
-      "Altura (cm)" = pf$altura, "Edat (anys)" = pf$edat, "Sexe biològic" = pf$sexe,
-      "Pes (kg)" = pf$pes, "Localitat habitual" = pf$localitat, "Tipus d'EM" = pf$tipus_em,
-      "Anys des del diagnòstic" = pf$anys_dx, "Predisposició genètica" = pf$genetica,
+      "IMC" = if (isTRUE(pf$altura > 0 && pf$pes > 0)) round(pf$pes / (pf$altura / 100)^2, 1) else "—",
+      "Latitud" = pf$lat, "Longitud" = pf$lon,
+      "Altura (cm)" = pf$altura,"Edat (anys)"=pf$edat, "Sexe biològic" = pf$sexe,
+      "Pes (kg)" = pf$pes,"Localitat habitual"=pf$localitat, "Tipus d'EM" = pf$tipus_em,
+      "Anys des del diagnòstic" = pf$anys_dx,"Predisposició genètica"=pf$genetica,
       "Empitjora amb la calor" = if (isTRUE(pf$sens_calor == 1)) "Sí" else "No",
-      "Antecedents mèdics" = pf$antecedents, "Sanitari de referència" = pf$sanitari
+      "Antecedents mèdics" = pf$antecedents,"Sanitari de referència"=pf$sanitari
     )
     showModal(modalDialog(
       title = "El meu perfil", easyClose = TRUE, footer = modalButton("Tanca"),
@@ -1452,7 +1502,7 @@ WHERE p.user_id = ?", rv$user$id)
       } else {
         tags$table(
           class = "table table-sm",
-          tags$tbody(lapply(names(camps), function(k) tags$tr(tags$th(k), tags$td(camps[[k]] %||% "—"))))
+          tags$tbody(lapply(names(camps),function(k)tags$tr(tags$th(k),tags$td(camps[[k]] %||% "—"))))
         )
       }
     ))
@@ -1467,51 +1517,60 @@ WHERE p.user_id = ?", rv$user$id)
   # ---- ambient
   observeEvent(input$get_env, {
     p <- user_loc()
-    if (isTRUE(input$canvi_loc) && nzchar(trimws(input$nova_localitat %||% ""))) {
+    if (isTRUE(input$canvi_loc)&&nzchar(trimws(input$nova_localitat %||% ""))) {
       g <- geocode(trimws(input$nova_localitat))
       if (is.null(g)) return(note("No s'ha trobat la nova localitat.", type = "warning"))
-      p <- data.frame(lat = g$lat, lon = g$lon)
+      p <- data.frame(lat = g$lat,lon=g$lon)
     }
     if (nrow(p) == 0 || is.na(p$lat)) return(note("El teu perfil no té una localitat vàlida. Demana-ho al teu sanitari.", type = "warning"))
-    e <- fetch_env(p$lat, p$lon)
+    e <- fetch_env(p$lat,p$lon)
     if (is.null(e)) return(note("No s'ha pogut obtenir el temps.", type = "error"))
+    rv$env <- list(date = TODAY(), tmax = e$tmax, tmin = e$tmin, sol = e$sol)
     updateNumericInput(session, "temp_in", value = e$temp)
     updateNumericInput(session, "hum_in", value = e$hum)
     updateNumericInput(session, "pres_in", value = e$pres)
-    if (!is.na(e$pm25)) updateNumericInput(session, "pm_in", value = e$pm25)
+    if (!is.na(e$pm25))updateNumericInput(session,"pmin",value=e$pm25)
   })
   observeEvent(input$get_env_d, {
     p <- user_loc()
-    if (isTRUE(input$canvi_d) && nzchar(trimws(input$nova_localitat_d %||% ""))) {
+    if (isTRUE(input$canvi_d)&&nzchar(trimws(input$nova_localitat_d %||% ""))) {
       g <- geocode(trimws(input$nova_localitat_d))
       if (is.null(g)) return(note("No s'ha trobat la nova localitat.", type = "warning"))
-      p <- data.frame(lat = g$lat, lon = g$lon)
+      p <- data.frame(lat = g$lat,lon=g$lon)
     }
     if (nrow(p) == 0 || is.na(p$lat)) return(note("El teu perfil no té una localitat vàlida. Demana-ho al teu sanitari.", type = "warning"))
-    e <- fetch_env_tomorrow(p$lat, p$lon)
+    e <- fetch_env_tomorrow(p$lat,p$lon)
     if (is.null(e)) return(note("No s'ha pogut obtenir la previsió.", type = "error"))
+    updateNumericInput(session, "tmin_d", value = round(e$tmin, 1))
     updateNumericInput(session, "temp_d", value = round(e$temp, 1))
     updateNumericInput(session, "hum_d", value = round(e$hum))
-    if (!is.na(e$pm25)) updateNumericInput(session, "pm_d", value = round(e$pm25, 1))
+    if (!is.na(e$pm25))updateNumericInput(session,"pm_d",value=round(e$pm25, 1))
   })
   
+  observeEvent(list(input$canvi_loc, input$nova_localitat), rv$env <- NULL, ignoreInit = TRUE)
+  output$sol_txt <- renderUI(p(if (is.null(rv$env)) "Llum solar: prem «Obté ambient actual»."
+                               else sprintf("Llum solar avui: %s %% de les hores de dia", rv$env$sol)))
+  dif_avui <- function() {
+    e <- rv$env; t <- input$temp_in
+    if (is.null(e) || !isTruthy(t)) 0 else max(e$tmax - t, t - e$tmin, 0)
+  }
   # ---- predicció instantània (avui)
   cur_x <- reactive({
-    req(rv$user, input$son, input$estres)
-    iv <- inf_vals(input$infeccions, input$sev_refredat, input$febre_temp, input$sev_infeccio)
-    make_x(input$son, input$estres, input$activitat %||% 30, input$cigarretes %||% 0,
-           iv$refredat, iv$febre, iv$infeccio, isTRUE(input$canvi_loc),
-           input$temp_in %||% 20, input$hum_in %||% 50, input$pm_in %||% 10, sens_calor())
+    req(rv$user,input$son, input$estres)
+    iv <- inf_vals(input$infeccions,input$sev_refredat, input$febre_temp,input$sev_infeccio)
+    make_x(input$son,input$estres, input$activitat%||%30,input$cigarretes %||% 0,
+           ivrefredat,ivfebre, ivinfeccio,isTRUE(input$canvi_loc),
+           dif_avui(),input$hum_in %||% 50, input$pm_in %||% 10, sens_calor())
   })
   output$pred_box <- renderUI({
     pr <- predict_mod(model_r(), cur_x())
-    col <- if (pr$mu < 3.5) "#2e8b57" else if (pr$mu < 6.5) "#e0a800" else "#c0392b"
-    lab <- if (pr$mu < 3.5) "Dia previsiblement bo" else if (pr$mu < 6.5) "Malestar moderat" else "Malestar alt"
+    col <- if (pr$mu<3.5)"#2e8b57" else if (pr$mu < 6.5) "#e0a800" else "#c0392b"
+    lab <- if (pr$mu<3.5)"Dia previsiblement bo" else if (pr$mu < 6.5) "Malestar moderat" else "Malestar alt"
     tagList(
-      div(style = sprintf("font-size:3rem;font-weight:700;color:%s", col), sprintf("%s %.1f / 10", sev_emoji(pr$mu), pr$mu)),
+      div(style = sprintf("font-size:3rem;font-weight:700;color:%s", col), sprintf("%s %.1f / 10", sev_emoji(pr$mu),pr$mu)),
       p(lab, sprintf("(interval ~ ±%.1f)", 1.28 * pr$sd)),
       span(class = "badge text-bg-secondary",
-           if (model_r()$n == 0) "Model inicial per defecte" else sprintf("Model personalitzat (%d registres)", model_r()$n)),
+           if (model_r()$n==0)"Model inicial per defecte" else sprintf("Model personalitzat (%d registres)",model_r()$n)),
       p(class = "text-muted small mt-2",
         "Model inicial amb coeficients orientatius, pendents d'ancorar amb dades obertes (BRAINTEASER, mSense)."))
   })
@@ -1519,23 +1578,29 @@ WHERE p.user_id = ?", rv$user$id)
   # ---- enquesta d'exactitud (si ahir vam fer una predicció per a avui)
   output$survey_ui <- renderUI({
     rv$tick; req(rv$user)
-    f <- q("SELECT pred_cal, sd FROM forecasts WHERE user_id = ? AND target_date = ? AND rating IS NULL",
+    f <- q("SELECT pred_cal FROM forecasts WHERE user_id=? AND target_date=? AND direccio IS NULL",
            rv$user$id, as.character(TODAY()))
     if (nrow(f) == 0) return(NULL)
-    card(card_header("Enquesta d'exactitud"),
-         p(sprintf("Ahir et vam preveure un malestar de %.1f/10 per a avui. Quan hagis registrat com et sents, digue'ns com d'encertada ha estat:", f$pred_cal)),
-         layout_columns(
-           radioButtons("sv_rating", "Exactitud", c("1 · gens" = 1, "2" = 2, "3" = 3, "4" = 4, "5 · molt" = 5),
-                        inline = TRUE, selected = character(0)),
-           radioButtons("sv_dir", "La predicció era…", c("Massa baixa" = -1, "Correcta" = 0, "Massa alta" = 1),
-                        inline = TRUE, selected = character(0))))
+    card(card_header("Enquesta sobre la predicció d'ahir"),
+      p(sprintf("Ahir vam preveure %.1f/10. Respon i desa el registre d'avui.", f$pred_cal)),
+      radioButtons("sv_dir", "La predicció era…", selected = character(0), choices = c(
+        "Massa baixa (et sents 3 punts o més per sobre)" = -2,
+        "Baixa (entre 1 i 3 punts per sobre)" = -1,
+        "Exacta (menys d'1 punt de diferència)" = 0,
+        "Alta (entre 1 i 3 punts per sota)" = 1,
+        "Massa alta (3 punts o més per sota)" = 2)),
+      radioButtons("sv_canvi", "Ha canviat alguna cosa del que vas planificar?", c("No" = 0, "Sí" = 1), inline = TRUE),
+      conditionalPanel("input.sv_canvi == '1'",
+        checkboxGroupInput("sv_que", "Què ha canviat?",
+          c("Son", "Estrès", "Activitat", "Tabac", "Malaltia", "Localitat", "Altres"))))
   })
-  
   observeEvent(input$save_daily, {
-    if (isTRUE(input$canvi_loc) && !nzchar(trimws(input$nova_localitat %||% "")))
+    if (is.null(rv$env) || rv$env$date != TODAY())
+      return(note("Abans de desar, prem el botó «Obté ambient actual».", type = "warning"))
+    if (isTRUE(input$canvi_loc)&&!nzchar(trimws(input$nova_localitat %||% "")))
       return(note("Indica la nova localitat.", type = "warning"))
     uid <- rv$user$id; d <- as.character(TODAY()); x <- cur_x()
-    iv <- inf_vals(input$infeccions, input$sev_refredat, input$febre_temp, input$sev_infeccio)
+    iv <- inf_vals(input$infeccions,input$sev_refredat, input$febre_temp,input$sev_infeccio)
     existed <- nrow(q("SELECT 1 FROM daily WHERE user_id = ? AND data = ?", uid, d)) > 0
     pr <- predict_mod(get_model(uid), x)$mu
     ex("INSERT INTO daily (user_id,data,son,estres,activitat,cigarretes,refredat,febre_temp,
@@ -1545,49 +1610,52 @@ WHERE p.user_id = ?", rv$user$id)
           febre_temp = EXCLUDED.febre_temp, infeccio = EXCLUDED.infeccio, canvi_loc = EXCLUDED.canvi_loc,
           nova_localitat = EXCLUDED.nova_localitat, temp = EXCLUDED.temp, humitat = EXCLUDED.humitat, pm25 = EXCLUDED.pm25,
           pred = EXCLUDED.pred, reportat = EXCLUDED.reportat",
-       uid, d, input$son, input$estres, input$activitat %||% 30, input$cigarretes %||% 0,
-       as.integer(iv$refredat), iv$febre, as.integer(iv$infeccio), as.integer(isTRUE(input$canvi_loc)),
-       if (isTRUE(input$canvi_loc)) trimws(input$nova_localitat) else NA_character_,
-       input$temp_in %||% 20, input$hum_in %||% 50, input$pm_in %||% 10, pr, input$reportat)
+       uid, d, input$son,input$estres, input$activitat%||%30,input$cigarretes %||% 0,
+       as.integer(ivrefredat),ivfebre, as.integer(ivinfeccio),as.integer(isTRUE(input$canvi_loc)),
+       if (isTRUE(input$canvi_loc))trimws(input$nova_localitat) else NA_character_,
+       input$temp_in%||%20,input$hum_in %||% 50, input$pm_in%||%10,pr,input$reportat)
     if (!existed) update_model(uid, x, input$reportat)       # no comptem dues vegades el mateix dia
-    ex("UPDATE forecasts SET reportat = ?, rating = COALESCE(?, rating), direccio = COALESCE(?, direccio)
-        WHERE user_id = ? AND target_date = ?", input$reportat,
-       if (length(input$sv_rating)) as.integer(input$sv_rating) else NA_integer_,
-       if (length(input$sv_dir)) as.integer(input$sv_dir) else NA_integer_, uid, d)
-    rv$tick <- rv$tick + 1
+    ex("UPDATE daily SET tmax=?, tmin=?, sol_pct=?, toca_sol=? WHERE user_id=? AND data=?",
+       rv$env$tmax, rv$env$tmin, rv$env$sol, as.integer(input$toca_sol), uid, d)
+
+    ex("UPDATE forecasts SET reportat=? WHERE user_id=? AND target_date=?", input$reportat, uid, d)
+    if (length(input$sv_dir))
+      ex("UPDATE forecasts SET direccio=?, canvi_plan=?, canvi_detall=? WHERE user_id=? AND target_date=?",
+         as.integer(input$sv_dir), as.integer(input$sv_canvi), paste(input$sv_que, collapse = ", "), uid, d)
+    rv$tick<-rv$tick + 1
     note("Registre desat. El model s'ha actualitzat.")
   })
   
   # ---- predicció per a demà
   x_tomorrow <- reactive({
-    req(rv$user, input$son_d, input$estres_d)
-    iv <- if (isTRUE(input$cont_malalt)) inf_vals(input$infeccions, input$sev_refredat, input$febre_temp, input$sev_infeccio)
+    req(rv$user,input$son_d, input$estres_d)
+    iv <- if (isTRUE(input$cont_malalt))inf_vals(input$infeccions, input$sev_refredat,input$febre_temp, input$sev_infeccio)
     else list(refredat = 0, febre = NA_real_, infeccio = 0)
-    make_x(input$son_d, input$estres_d, input$act_d %||% 30, input$cig_d %||% 0,
-           iv$refredat, iv$febre, iv$infeccio, isTRUE(input$canvi_d),
-           input$temp_d %||% 20, input$hum_d %||% 50, input$pm_d %||% 10, sens_calor())
+    make_x(input$son_d,input$estres_d, input$act_d%||%30,input$cig_d %||% 0,
+           ivrefredat,ivfebre, ivinfeccio,isTRUE(input$canvi_d),
+           max((input$temp_d %||% 22) - (input$tmin_d %||% 15), 0),input$hum_d %||% 50, input$pm_d %||% 10, sens_calor())
   })
-  fc <- reactive({ rv$tick; forecast_for(rv$user$id, x_tomorrow()) })
+  fc <- reactive({ rv$tick;forecast_for(rv$user$id, x_tomorrow()) })
   output$fc_box <- renderUI({
     f <- fc()
-    col <- if (f$mu < 3.5) "#2e8b57" else if (f$mu < 6.5) "#e0a800" else "#c0392b"
+    col <- if (f$mu<3.5)"#2e8b57" else if (f$mu < 6.5) "#e0a800" else "#c0392b"
     tagList(
       p(strong(format(TODAY() + 1, "%d/%m/%Y"))),
-      div(style = sprintf("font-size:3rem;font-weight:700;color:%s", col), sprintf("%s %.1f / 10", sev_emoji(f$mu), f$mu)),
-      p(sprintf("interval ~ %.1f – %.1f", max(0, f$mu - 1.28 * f$sd), min(10, f$mu + 1.28 * f$sd))),
+      div(style = sprintf("font-size:3rem;font-weight:700;color:%s", col), sprintf("%s %.1f / 10", sev_emoji(f$mu),f$mu)),
+      p(sprintf("interval ~ %.1f – %.1f", max(0, f$mu-1.28*f$sd), min(10, f$mu+1.28*f$sd))),
       if (f$ci$n > 0) p(class = "text-muted small",
-                        sprintf("Calibrada amb %d prediccions anteriors (correcció %+.2f punts).", f$ci$n, f$ci$bias))
+                      sprintf("Calibrada amb %d prediccions anteriors (correcció %+.2f punts).", f$ci$n, f$ci$bias))
       else p(class = "text-muted small", "Encara sense calibratge: respon l'enquesta d'exactitud els dies vinents."))
   })
   observeEvent(input$save_fc, {
-    if (isTRUE(input$canvi_d) && !nzchar(trimws(input$nova_localitat_d %||% "")))
+    if (isTRUE(input$canvi_d)&&!nzchar(trimws(input$nova_localitat_d %||% "")))
       return(note("Indica la nova localitat.", type = "warning"))
     f <- fc()
     ex("INSERT INTO forecasts (user_id, target_date, pred_raw, pred_cal, sd) VALUES (?,?,?,?,?)
         ON CONFLICT (user_id, target_date) DO UPDATE SET pred_raw = EXCLUDED.pred_raw,
           pred_cal = EXCLUDED.pred_cal, sd = EXCLUDED.sd,
-          reportat = NULL, rating = NULL, direccio = NULL",
-       rv$user$id, as.character(TODAY() + 1), f$raw, f$mu, f$sd)
+          reportat = NULL, rating = NULL, direccio = NULL, canvi_plan = NULL, canvi_detall = NULL",
+       rv$user$id, as.character(TODAY() + 1), f$raw,f$mu, f$sd)
     note("Predicció desada. Demà et preguntarem com d'encertada ha estat.")
   })
   
@@ -1596,22 +1664,22 @@ WHERE p.user_id = ?", rv$user$id)
   observeEvent(input$e_add, {
     req(input$e_q > 0)
     ex("INSERT INTO expenses (user_id, data, categoria, quantitat, nota) VALUES (?,?,?,?,?)",
-       rv$user$id, as.character(input$e_data), input$e_cat, input$e_q, input$e_nota)
-    rv$tick <- rv$tick + 1
+       rv$user$id, as.character(input$e_data),input$e_cat, input$e_q,input$e_nota)
+    rv$tick<-rv$tick + 1
   })
   output$t_exp <- renderDT(datatable(exp_r(), rownames = FALSE, options = list(pageLength = 6)))
   output$e_forecast <- renderUI({
-    rv$tick; f <- expense_forecast(rv$user$id)
+    rv$tick;f<-expense_forecast(rv$user$id)
     if (is.null(f)) p("Encara no hi ha despeses registrades.")
-    else tagList(h4(sprintf("Despesa prevista el mes vinent: %.0f €", f$valor)), em(f$metode))
+    else tagList(h4(sprintf("Despesa prevista el mes vinent: %.0f €", f$valor)),em(f$metode))
   })
   
   # ---- comentaris clínics
   observeEvent(input$note_add, {
     pid <- target(); req(nzchar(trimws(input$note_txt)))
     ex("INSERT INTO notes (patient_id, author_id, data, text, visible) VALUES (?,?,?,?,?)",
-       pid, rv$user$id, as.character(Sys.time()), trimws(input$note_txt), as.integer(isTRUE(input$note_vis)))
-    updateTextAreaInput(session, "note_txt", value = ""); rv$tick <- rv$tick + 1
+       pid, rv$user$id, as.character(Sys.time()), trimws(input$note_txt),as.integer(isTRUE(input$note_vis)))
+    updateTextAreaInput(session, "note_txt", value = ""); rv$tick<-rv$tick + 1
   })
   output$t_notes <- renderDT({
     rv$tick
@@ -1626,7 +1694,7 @@ WHERE p.user_id = ?", rv$user$id)
     if (length(fila) != 1) return(note("Selecciona un comentari de la taula.", type = "warning"))
     ids <- q("SELECT id FROM notes WHERE patient_id = ? ORDER BY data DESC, id DESC", target())$id
     n <- ex("DELETE FROM notes WHERE id = ? AND patient_id = ? AND author_id = ?", ids[fila], target(), rv$user$id)
-    rv$tick <- rv$tick + 1
+    rv$tick<-rv$tick + 1
     if (n > 0) note("Comentari eliminat.") else note("Només pots eliminar els comentaris que has escrit tu.", type = "warning")
   })
   output$t_my_notes <- renderDT({
@@ -1637,14 +1705,14 @@ WHERE p.user_id = ?", rv$user$id)
               rownames = FALSE, options = list(pageLength = 6))
   })
   output$badge_notes <- renderUI({
-    req(rv$user); rv$tick; invalidateLater(30000, session)
+    req(rv$user);rv$tick; invalidateLater(30000, session)
     n <- q("SELECT COUNT(*) AS n FROM notes WHERE patient_id = ? AND visible = 1 AND seen = 0", rv$user$id)$n
     if (n > 0) span(class = "badge text-bg-danger ms-1", n)
   })
   observeEvent(input$tabs_pacient, {
     req(input$tabs_pacient == "notes")
     ex("UPDATE notes SET seen = 1 WHERE patient_id = ? AND visible = 1", rv$user$id)
-    rv$tick <- rv$tick + 1
+    rv$tick<-rv$tick + 1
   })
   
   # ---- estadístiques (pacient / sanitari)
@@ -1657,12 +1725,12 @@ WHERE p.user_id = ?", rv$user$id)
     d <- daily_r(); if (nrow(d) == 0) return(p("Encara no hi ha registres."))
     tend <- if (nrow(d) >= 5) coef(lm(reportat ~ as.numeric(data), d))[2] * 30 else NA
     layout_columns(
-      value_box("Malestar mitjà", sprintf("%s %.1f", sev_emoji(mean(d$reportat)), mean(d$reportat)), theme = "primary"),
+      value_box("Malestar mitjà", sprintf("%s %.1f", sev_emoji(mean(d$reportat)),mean(d$reportat)), theme = "primary"),
       value_box("Dies amb malestar ≥ 7", sprintf("%.0f %%", 100 * mean(d$reportat >= 7)), theme = "danger"),
       value_box("Tendència (per mes)", if (is.na(tend)) "—" else sprintf("%+.1f", tend), theme = "secondary"),
       value_box("Registres", nrow(d), theme = "info"))
   })
-  output$p_time <- renderPlot({
+  output$p_time <- plot_segur("Encara no hi ha prou registres.", function() {
     d <- daily_r(); validate(need(nrow(d) >= 2, "Calen almenys 2 registres."))
     ggplot(d, aes(data)) +
       annotate("rect", xmin = -Inf, xmax = Inf, ymin = 0,   ymax = 3.5, fill = COL$good_bg, alpha = .6) +
@@ -1671,7 +1739,7 @@ WHERE p.user_id = ?", rv$user$id)
       geom_line(aes(y = pred, colour = "Previst", linetype = "Previst"), linewidth = .8) +
       geom_line(aes(y = reportat, colour = "Reportat", linetype = "Reportat"), linewidth = 1.1) +
       geom_point(aes(y = reportat, colour = "Reportat"), size = 2) +
-      scale_colour_manual(values = c(Reportat = COL$brand, Previst = COL$muted)) +
+      scale_colour_manual(values = c(Reportat = COL$brand,Previst=COL$muted)) +
       scale_linetype_manual(values = c(Reportat = "solid", Previst = "22")) +
       scale_y_continuous(limits = c(0, 10), breaks = seq(0, 10, 2)) +
       scale_x_date(date_labels = "%d/%m") +
@@ -1687,7 +1755,7 @@ WHERE p.user_id = ?", rv$user$id)
       geom_hline(yintercept = 0, colour = COL$muted) +
       geom_col(width = .65) +
       geom_point(aes(y = def, shape = "Valor inicial"), colour = COL$ink, size = 2.5) +
-      scale_fill_manual(values = c(Empitjora = COL$worse, Ajuda = COL$better)) +
+      scale_fill_manual(values = c(Empitjora = COL$worse,Ajuda=COL$better)) +
       scale_shape_manual(values = 18) +
       coord_flip() +
       labs(x = NULL, y = "Efecte sobre el malestar (punts per unitat)", fill = NULL, shape = NULL) +
@@ -1710,12 +1778,13 @@ WHERE p.user_id = ?", rv$user$id)
       theme_ms(12) + theme(panel.grid = element_blank())
   })
   
-  output$p_factors <- renderPlot({
+  output$p_factors <- plot_segur("Calen més registres i més variats.", function() {
     d <- daily_r(); validate(need(nrow(d) >= 5, "Calen almenys 5 registres."))
     d <- d |>
       select(reportat, `Son (h)` = son, `Estrès` = estres,
              `Activitat (min)` = activitat, `Temp. (°C)` = temp) |>
       pivot_longer(-reportat) |>
+      filter(!is.na(value), !is.na(reportat)) |>
       group_by(name) |>
       filter(n_distinct(value) > 1) |>
       ungroup()
@@ -1727,7 +1796,7 @@ WHERE p.user_id = ?", rv$user$id)
       labs(x = NULL, y = "Malestar") + theme_ms(11)
   })
   
-  output$p_exp <- renderPlot({
+  output$p_exp <- plot_segur("Encara no hi ha despeses.", function() {
     e <- exp_r(); validate(need(nrow(e) > 0, "Sense despeses registrades."))
     e |> mutate(mes = substr(data, 1, 7)) |>
       ggplot(aes(mes, quantitat, fill = categoria)) +
@@ -1747,8 +1816,8 @@ WHERE p.user_id = ?", rv$user$id)
   output$calib_txt <- renderUI({
     rv$tick; ci <- calib_info(as.integer(target()))
     if (ci$n == 0) return(p("Encara no hi ha prediccions de demà avaluades."))
-    p(sprintf("Prediccions avaluades: %d · error absolut mitjà: %.1f punts · biaix corregit: %+.2f · exactitud percebuda per l'usuari: %s",
-              ci$n, ci$mae, ci$bias, if (is.na(ci$rating)) "—" else sprintf("%.1f/5", ci$rating)))
+    p(sprintf("Prediccions avaluades: %d · error absolut mitjà: %.1f punts · biaix corregit: %+.2f",
+              ci$n, ci$mae, ci$bias))
   })
   output$t_daily <- renderDT({
     d <- daily_r() |> arrange(desc(data)) |> head(30) |>
@@ -1757,7 +1826,7 @@ WHERE p.user_id = ?", rv$user$id)
   })
   
   # ---- investigadors: dataset pseudonimitzat (només pacients que han acceptat compartir)
-  is_res <- function() req(rv$user, rv$user$role == "investigador")
+  is_res <- function() req(rv$user,rv$user$role == "investigador")
   rs_all <- reactive({
     is_res(); rv$tick
     d <- q("SELECT u.id AS uid, p.sexe, p.edat, p.altura, p.pes, p.tipus_em, p.anys_dx, p.genetica,
@@ -1767,12 +1836,12 @@ WHERE p.user_id = ?", rv$user$id)
             WHERE u.share_stats = 1 AND u.role = 'pacient'")
     if (nrow(d) == 0) return(d)
     salt <- Sys.getenv("MSAPP_SALT", "dev-salt")
-    d$pid <- vapply(d$uid, function(i) paste0("P", substr(bin2hex(hash(charToRaw(paste0(salt, i)))), 1, 8)), character(1))
-    d$edat_banda <- cut(d$edat, c(0, 18, 30, 40, 50, 60, 70, 120), right = FALSE,
-                        labels = c("<18", "18-29", "30-39", "40-49", "50-59", "60-69", "70+"))
-    d$imc <- round(d$pes / (d$altura / 100)^2, 1)
-    d$febre_graus <- pmax(ifelse(is.na(d$febre_temp), 37, d$febre_temp) - 37, 0)
-    d$data <- as.Date(d$data)
+    d$pid<-vapply(d$uid, function(i) paste0("P", substr(bin2hex(hash(charToRaw(paste0(salt, i)))), 1, 8)), character(1))
+    d$edat_banda<-cut(d$edat, c(0, 18, 30, 40, 50, 60, 70, 120), right = FALSE,
+                    labels = c("<18", "18-29", "30-39", "40-49", "50-59", "60-69", "70+"))
+    d$imc<-round(d$pes / (d$altura / 100)^2, 1)
+    d$febre_graus<-pmax(ifelse(is.na(d$febre_temp), 37, d$febre_temp) - 37, 0)
+    d$data<-as.Date(d$data)
     d |> select(pid, data, sexe, edat_banda, imc, tipus_em, anys_dx, genetica, son, estres, activitat,
                 cigarretes, refredat, febre_temp, febre_graus, infeccio, canvi_loc, temp, humitat,
                 pm25, pred, reportat)
@@ -1785,8 +1854,8 @@ WHERE p.user_id = ?", rv$user$id)
   rs_f <- reactive({
     d <- rs_all()
     if (nrow(d) == 0) return(d)
-    if (length(input$rs_sexe)) d <- d |> filter(sexe %in% input$rs_sexe)
-    if (length(input$rs_em))   d <- d |> filter(tipus_em %in% input$rs_em)
+    if (length(input$rs_sexe))d<-d|>filter(sexe%in%input$rs_sexe)
+    if (length(input$rs_em))  d<-d|>filter(tipus_em%in%input$rs_em)
     d
   })
   output$rs_kpis <- renderUI({
@@ -1795,13 +1864,13 @@ WHERE p.user_id = ?", rv$user$id)
       value_box("Pacients", length(unique(d$pid)), theme = "primary"),
       value_box("Registres", nrow(d), theme = "info"),
       value_box("Malestar mitjà", sprintf("%.2f", mean(d$reportat, na.rm = TRUE)), theme = "secondary"),
-      value_box("Error abs. model", sprintf("%.2f", mean(abs(d$reportat - d$pred), na.rm = TRUE)), theme = "danger"))
+      value_box("Error abs. model", sprintf("%.2f", mean(abs(d$reportat-d$pred), na.rm = TRUE)), theme = "danger"))
   })
   output$rs_table <- renderDT(datatable(rs_f(), rownames = FALSE, filter = "top", options = list(pageLength = 10, scrollX = TRUE)))
   output$dl_csv <- downloadHandler(
     filename = function() paste0("msapp_dataset_", TODAY(), ".csv"),
     content = function(file) { is_res(); write.csv(rs_f(), file, row.names = FALSE) })
-  output$rs_plot_out <- renderPlot({
+  output$rs_plot_out <- plot_segur("Encara no hi ha prou dades de pacients.", function() {
     is_res(); d <- rs_f(); validate(need(nrow(d) > 0, "Sense dades compartides."))
     th <- theme_ms(13)
     switch(input$rs_plot,
@@ -1810,10 +1879,10 @@ WHERE p.user_id = ?", rv$user$id)
              geom_boxplot(fill = NA, colour = COL$ink, outlier.shape = NA, width = .5) +
              labs(x = "Sexe biològic", y = "Malestar") + th,
            temp = ggplot(d, aes(temp, reportat)) + geom_point(alpha = .35, colour = COL$brand) +
-             geom_smooth(method = "lm", formula = y ~ x, colour = COL$worse, fill = COL$worse, alpha = .15) +
+             geom_smooth(method = "lm", formula = y ~ x, colour = COL$worse,fill=COL$worse, alpha = .15) +
              labs(x = "Temperatura (°C)", y = "Malestar") + th,
            son = ggplot(d, aes(son, reportat)) + geom_point(alpha = .35, colour = COL$brand) +
-             geom_smooth(method = "lm", formula = y ~ x, colour = COL$worse, fill = COL$worse, alpha = .15) +
+             geom_smooth(method = "lm", formula = y ~ x, colour = COL$worse,fill=COL$worse, alpha = .15) +
              labs(x = "Hores de son", y = "Malestar") + th,
            em = ggplot(d, aes(tipus_em, reportat)) +
              geom_jitter(width = .15, alpha = .25, colour = COL$brand) +
@@ -1827,7 +1896,7 @@ WHERE p.user_id = ?", rv$user$id)
              ggplot(as.data.frame(as.table(cm)), aes(Var1, Var2, fill = Freq)) +
                geom_tile(colour = "white") +
                geom_text(aes(label = sprintf("%.1f", Freq)), size = 3, na.rm = TRUE) +
-               scale_fill_gradient2(low = COL$better, mid = "white", high = COL$worse, limits = c(-1, 1)) +
+               scale_fill_gradient2(low = COL$better,mid="white",high=COL$worse, limits = c(-1, 1)) +
                labs(x = NULL, y = NULL, fill = "r") + th +
                theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
            })
@@ -1846,32 +1915,35 @@ WHERE p.user_id = ?", rv$user$id)
            txt = sprintf("Regressió lineal, %d registres (sense efecte pacient)", nrow(d)))
     }
   })
-  output$rs_method <- renderText(rs_fit()$txt)
-  output$rs_coefs  <- renderDT({
-    cf <- as.data.frame(coef(summary(rs_fit()$m))); cf$terme <- rownames(cf)
+  output$rs_method <- renderText(segur("Calen més pacients i registres per fer l'anàlisi.",
+                                       function() rs_fit()$txt))
+  output$rs_coefs <- dt_segur("Calen més pacients i registres per fer l'anàlisi.", function() {
+    cf <- as.data.frame(coef(summary(rs_fit()$m)));cf$terme <- rownames(cf)
     datatable(cf[, c("terme", setdiff(names(cf), "terme"))], rownames = FALSE, options = list(dom = "t")) |>
       formatRound(setdiff(names(cf), "terme"), 3)
   })
-
+  
   sim_beta <- reactive({
     is_res()
-    if (identical(input$sim_model, "combinat")) prior_mean() else BETA0
+    if (input$sim_model == "combinat") prior_mean()
+    else if (input$sim_model == "entrenat") { validate(need(rv$sim, "Primer executa la simulació del bloc 3.")); rv$sim$m }
+    else BETA0
   })
   sim_args <- reactive({
-    is_res(); req(input$sim_son, input$sim_estres)
+    is_res(); req(input$sim_son,input$sim_estres)
     list(
-      son = input$sim_son, estres = input$sim_estres, activitat = input$sim_act %||% 30,
-      cigarretes = input$sim_cig %||% 0, refredat = input$sim_ref, febre_temp = input$sim_feb %||% 37,
-      infeccio = input$sim_inf, canvi_loc = isTRUE(input$sim_loc), temp = input$sim_temp %||% 20,
-      humitat = input$sim_hum %||% 50, pm25 = input$sim_pm %||% 10, sens_calor = isTRUE(input$sim_calor)
+      son = input$sim_son,estres=input$sim_estres, activitat = input$sim_act %||% 30,
+      cigarretes = input$sim_cig%||%0,refredat=input$sim_ref, febre_temp = input$sim_feb %||% 37,
+      infeccio = input$sim_inf,canvi_loc=isTRUE(input$sim_loc), temp = input$sim_temp %||% 20,
+      humitat = input$sim_hum%||%50,pm25=input$sim_pm %||% 10, sens_calor = isTRUE(input$sim_calor)
     )
   })
   sim_prior <- function(beta) list(m = beta, P = diag(P0, length(beta)), s2 = SIGMA2)
   output$sim_pred <- renderUI({
-    pr <- predict_mod(sim_prior(sim_beta()), do.call(make_x, sim_args()))
+    pr <- predict_mod(if (input$sim_model == "entrenat") { sim_beta(); rv$sim } else sim_prior(sim_beta()), do.call(make_x, sim_args()))
     div(
       div(style = sprintf("font-size:2.6rem;font-weight:700;color:%s", sev_col(pr$mu)),
-          sprintf("%s %.1f / 10", sev_emoji(pr$mu), pr$mu)),
+          sprintf("%s %.1f / 10", sev_emoji(pr$mu),pr$mu)),
       p(sprintf("interval ~ ±%.1f (pacient nou, sense registres)", 1.28 * pr$sd))
     )
   })
@@ -1882,13 +1954,13 @@ WHERE p.user_id = ?", rv$user$id)
     etiq <- c(son = "Hores de son", estres = "Estrès (0-10)", activitat = "Activitat (min)",
               cigarretes = "Cigarretes", temp = "Temperatura (°C)", humitat = "Humitat (%)",
               pm25 = "PM2.5 (µg/m³)")
-    xs <- seq(rangs[[input$sim_var]][1], rangs[[input$sim_var]][2], length.out = 60)
-    mod <- sim_prior(sim_beta())
+    xs <- seq(rangs[[input$sim_var]][1],rangs[[input$sim_var]][2], length.out = 60)
+    mod <- if (input$sim_model == "entrenat") { sim_beta(); rv$sim } else sim_prior(sim_beta())
     base <- sim_args()
     d <- do.call(rbind, lapply(xs, function(v) {
       base[[input$sim_var]] <- v
       pr <- predict_mod(mod, do.call(make_x, base))
-      data.frame(x = v, mu = pr$mu, lo = max(0, pr$mu - 1.28 * pr$sd), hi = min(10, pr$mu + 1.28 * pr$sd))
+      data.frame(x = v, mu = pr$mu,lo=max(0,pr$mu - 1.28 * pr$sd),hi=min(10,pr$mu + 1.28 * pr$sd))
     }))
     ggplot(d, aes(x, mu)) +
       geom_ribbon(aes(ymin = lo, ymax = hi), fill = COL$brand, alpha = .15) +
@@ -1910,30 +1982,43 @@ WHERE p.user_id = ?", rv$user$id)
       x <- make_x(son = min(max(rnorm(1, 7, 1), 3), 11), estres = runif(1, 0, 10),
                   activitat = max(rnorm(1, 30, 15), 0), cigarretes = 0, refredat = 0,
                   febre_temp = NA_real_, infeccio = 0, canvi_loc = FALSE,
-                  temp = rnorm(1, 20, 6), humitat = min(max(rnorm(1, 55, 15), 10), 100),
+                  temp = max(rnorm(1, 8, 3), 0), humitat = min(max(rnorm(1, 55, 15), 10), 100),
                   pm25 = max(rnorm(1, 12, 5), 0), sens_calor = TRUE)
       y <- min(max(sum(x * beta_real) + rnorm(1, 0, input$sim_soroll), 0), 10)
       k <- min(length(pred_hist), 20)
       s2 <- (2 * SIGMA2 + sum(tail((y_hist - pred_hist)^2, k))) / (2 + k)
       pr <- predict_mod(list(m = m, P = P, s2 = s2), x)
-      res[[i]] <- data.frame(dia = i, ample = 1.28 * pr$sd, error = abs(y - pr$mu))
+      res[[i]] <- data.frame(dia = i, ample = 1.28 * pr$sd,error=abs(y-pr$mu))
       pred_hist <- c(pred_hist, pr$mu)
       y_hist <- c(y_hist, y)
       P_old <- P
       P <- P_old + tcrossprod(x) / SIGMA2
       m <- as.numeric(solve(P, P_old %*% m + x * y / SIGMA2))
     }
+    rv$sim <- list(m = m, P = P, s2 = s2)
     do.call(rbind, res)
   })
-  output$sim_train <- renderPlot({
+  output$sim_train <- plot_segur("No s'ha pogut fer la simulació.", function() {
     d <- sim_train_data()
     ggplot(d, aes(dia)) +
       geom_line(aes(y = error, colour = "Error absolut"), alpha = .6) +
       geom_line(aes(y = ample, colour = "Meitat de l'interval"), linewidth = 1.2) +
-      scale_colour_manual(values = c("Meitat de l'interval" = COL$brand, "Error absolut" = COL$muted)) +
+      scale_colour_manual(values = c("Meitat de l'interval" = COL$brand,"Error absolut"=COL$muted)) +
       labs(x = "Dies d'entrenament", y = "Punts de malestar", colour = NULL) +
       theme_ms(13)
+  })
+  output$preus <- renderUI({
+    rv$tick; req(rv$user)
+    pais <- q("SELECT pais FROM profile WHERE user_id = ?", target())$pais
+    if (!file.exists("preus_locals.csv")) return(p("Encara no hi ha preus de referència."))
+    x <- read.csv("preus_locals.csv")
+    x <- x[x$pais %in% pais, ]
+    if (nrow(x) == 0) return(p("No hi ha preus de referència per al teu país."))
+    tagList(h5("Cost orientatiu al teu país"),
+            tags$ul(lapply(seq_len(nrow(x)), function(i) tags$li(sprintf("%s: %.0f €", x$categoria[i], x$cost_eur[i])))))
   })
 }
 
 shinyApp(ui, server)
+
+
