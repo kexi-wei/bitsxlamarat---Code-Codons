@@ -11,3 +11,5 @@ L'aplicació AvisEM integra 3 possibles perspectives; pacient, sanitari o invest
 El pacient també té una finestra on es mostren els comentaris del sanitari. El sanitari té accés als estadístics de tots els pacients que li pertoquen i pot visualitzar les dades i registres de la base de dades. Inclou una interfície amb gràfics, on apareix un gràfic de barres divergent indicant l'afectació de cada factor, així pot ajudar-lo a realitzar un millor diagnòstic.
 
 L'investigador, per altra part, podrà veure totes les dades dels pacients qui hagin acceptat compartir les dades amb motiu d'investigació, tanmateix, aquestes dades estan xifrades per a tenir en compte la privacitat de cada pacient.
+
+Biel
