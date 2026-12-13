@@ -190,6 +190,10 @@ for (s in c(
   "CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER, expires DOUBLE PRECISION)"
 )) dbExecute(con, s)
 
+dbExecute(con, "CREATE TABLE IF NOT EXISTS medications (id SERIAL PRIMARY KEY, patient_id INTEGER,
+  author_id INTEGER, serie TEXT, nom TEXT, dosi TEXT, data TEXT, hora TEXT)")
+dbExecute(con, "CREATE TABLE IF NOT EXISTS symptoms (id SERIAL PRIMARY KEY, user_id INTEGER, data TEXT, text TEXT)")
+
 # ADAPTAR LES CONSULTES AL FORMAT DE POSTGRESQL
 
 .pg <- function(sql) {
@@ -624,6 +628,27 @@ extra_css <- "
            position:relative; z-index:50; overflow:visible; margin-bottom:1rem; }
 "
 
+# ---- Calendari de medicació (mes) i previsió de 7 dies
+cal_medicacio <- function(df, primer) {
+  dies <- seq(primer, seq(primer, by = "month", length.out = 2)[2] - 1, by = "day")
+  cel <- c(rep(list(tags$td()), as.integer(format(primer, "%u")) - 1), lapply(seq_along(dies), function(i) {
+    m <- df[df$data == as.character(dies[i]), ]
+    tags$td(style = if (dies[i] == TODAY()) "background:#ccfbf1", strong(i),
+      lapply(seq_len(nrow(m)), function(k) div(class = "small", paste(m$hora[k], m$nom[k], m$dosi[k]))))
+  }))
+  tags$div(style = "overflow-x:auto", tags$table(class = "table table-bordered",
+    tags$thead(tags$tr(lapply(c("Dl", "Dt", "Dc", "Dj", "Dv", "Ds", "Dg"), tags$th))),
+    tags$tbody(lapply(split(cel, ceiling(seq_along(cel) / 7)), tags$tr))))
+}
+temps_7dies <- function(lat, lon) tryCatch({
+  d <- request("https://api.open-meteo.com/v1/forecast") |>
+    req_url_query(latitude = lat, longitude = lon, forecast_days = 8, timezone = "auto",
+      daily = "temperature_2m_max,temperature_2m_min,relative_humidity_2m_mean") |>
+    req_timeout(8) |> req_perform() |> resp_body_json()
+  data.frame(dif = num(d$daily$temperature_2m_max) - num(d$daily$temperature_2m_min),
+             hum = num(d$daily$relative_humidity_2m_mean))[-1, ]
+}, error = function(e) NULL)
+
 # ---------- 7. UI ---------------------------------------------------
 auth_ui <- div(
   class = "auth-bg",
@@ -739,6 +764,24 @@ main_ui <- function(role) {
           actionButton("edit_pat", "Perfil clínic", class = "btn-med-info mb-3")),
       navset_card_tab(
         nav_panel("Estadístiques", stats_panels()),
+        nav_panel("Evolució i simulació",
+          card(card_header("Evolució del malestar"), plotOutput("s_evol", height = 300)),
+          card(card_header("Simulació dels pròxims 7 dies"),
+            layout_columns(
+              sliderInput("s_son", "Hores de son", 0, 12, 7, step = 0.5),
+              sliderInput("s_estres", "Estrès", 0, 10, 4),
+              numericInput("s_act", "Activitat (min)", 30, 0, 300),
+              numericInput("s_cig", "Cigarretes", 0, 0, 80)),
+            plotOutput("s_sim", height = 300), uiOutput("s_nota"))),
+        nav_panel("Medicació",
+          card(textInput("m_nom", "Medicament"), textInput("m_dosi", "Dosi"),
+            textInput("m_hora", "Hora", "09:00"),
+            dateRangeInput("m_dates", "Des de / fins a", TODAY(), TODAY()),
+            numericInput("m_cada", "Repetir cada quants dies", 1, 1, 365),
+            actionButton("m_add", "Programa", class = "btn-med-success")),
+          card(dateInput("m_mes", "Mes a mostrar", TODAY()), uiOutput("cal_san"),
+            DTOutput("t_med"), actionButton("m_del", "Elimina la pauta seleccionada", class = "btn-med-danger"))),
+        nav_panel("Símptomes del pacient", card(DTOutput("t_sym_san"))),
         nav_panel("Comentaris clínics",
           card(textAreaInput("note_txt", "Observacions", rows = 4),
                checkboxInput("note_vis", "Visible per al pacient", TRUE),
@@ -842,6 +885,12 @@ main_ui <- function(role) {
       nav_panel(
         "Avui",
         uiOutput("survey_ui"),
+        card(card_header("Com et trobes avui? Comentaris i símptomes"),
+          checkboxGroupInput("sym_tipus", NULL, inline = TRUE,
+            c("Tremolor a les mans", "Visió alterada", "Fatiga", "Formigueig", "Equilibri", "Dolor")),
+          textAreaInput("sym_txt", "Explica-ho (opcional)", rows = 2),
+          actionButton("sym_add", "Desa el comentari", class = "btn-med-success"),
+          DTOutput("t_sym")),
         layout_columns(
           col_widths = c(6, 6),
           card(
@@ -931,6 +980,7 @@ main_ui <- function(role) {
           card(card_header("Previsió i historial"), uiOutput("e_forecast"), uiOutput("preus"), DTOutput("t_exp"))
         )
       ),
+      nav_panel("Medicació", card(dateInput("p_mes", "Mes a mostrar", TODAY()), uiOutput("cal_pac"))),
       nav_panel("Estadístiques", stats_panels()),
       nav_panel(
         title = tagList("Comentaris del sanitari", uiOutput("badge_notes", inline = TRUE)),
@@ -2007,6 +2057,88 @@ WHERE p.user_id = ?", rv$user$id)
       labs(x = "Dies d'entrenament", y = "Punts de malestar", colour = NULL) +
       theme_ms(13)
   })
+  # ---- símptomes
+  observeEvent(input$sym_add, {
+    req(rv$user$role == "pacient")
+    txt <- paste(c(input$sym_tipus, if (nzchar(trimws(input$sym_txt))) trimws(input$sym_txt)), collapse = "; ")
+    if (!nzchar(txt)) return(note("Marca un símptoma o escriu un comentari.", type = "warning"))
+    ex("INSERT INTO symptoms (user_id, data, text) VALUES (?,?,?)", rv$user$id, as.character(TODAY()), txt)
+    updateCheckboxGroupInput(session, "sym_tipus", selected = character(0))
+    updateTextAreaInput(session, "sym_txt", value = "")
+    rv$tick <- rv$tick + 1; note("Comentari desat.")
+  })
+  sym_tab <- function() { rv$tick
+    datatable(q("SELECT data, text AS comentari FROM symptoms WHERE user_id = ? ORDER BY id DESC", target()),
+              rownames = FALSE, options = list(pageLength = 5)) }
+  output$t_sym <- renderDT(sym_tab())
+  output$t_sym_san <- renderDT(sym_tab())
+
+  # ---- medicació
+  med_r <- reactive({ rv$tick
+    q("SELECT * FROM medications WHERE patient_id = ? ORDER BY data, hora", target()) })
+  observeEvent(input$m_add, {
+    req(rv$user$role == "sanitari")
+    f <- input$m_dates
+    if (!nzchar(trimws(input$m_nom)) || anyNA(f) || f[2] < f[1] || !isTRUE(input$m_cada >= 1))
+      return(note("Revisa el medicament, les dates i la repetició.", type = "error"))
+    serie <- bin2hex(random(8))
+    for (d in as.character(seq(f[1], f[2], by = input$m_cada)))
+      ex("INSERT INTO medications (patient_id, author_id, serie, nom, dosi, data, hora) VALUES (?,?,?,?,?,?,?)",
+         target(), rv$user$id, serie, trimws(input$m_nom), input$m_dosi, d, input$m_hora)
+    rv$tick <- rv$tick + 1; note("Medicació programada.")
+  })
+  output$t_med <- renderDT(datatable(med_r()[, c("data", "hora", "nom", "dosi")], rownames = FALSE,
+                                     selection = "single", options = list(pageLength = 6)))
+  observeEvent(input$m_del, {
+    i <- input$t_med_rows_selected
+    if (length(i) != 1) return(note("Selecciona una fila.", type = "warning"))
+    ex("DELETE FROM medications WHERE serie = ? AND patient_id = ?", med_r()$serie[i], target())
+    rv$tick <- rv$tick + 1
+  })
+  mes1 <- function(d) as.Date(format(d %||% TODAY(), "%Y-%m-01"))
+  output$cal_san <- renderUI(cal_medicacio(med_r(), mes1(input$m_mes)))
+  output$cal_pac <- renderUI(cal_medicacio(med_r(), mes1(input$p_mes)))
+  # Avís en entrar (després d'acceptar els termes)
+  observeEvent(list(rv$user$id, rv$user$terms_at), {
+    req(rv$user$role == "pacient", !is.na(rv$user$terms_at))
+    m <- q("SELECT nom, dosi, hora FROM medications WHERE patient_id = ? AND data = ? ORDER BY hora",
+           rv$user$id, as.character(TODAY()))
+    if (nrow(m) > 0) showNotification(id = "avis_med", duration = NULL, type = "warning",
+      tagList(strong("Avui has de prendre:"), lapply(paste(m$hora, "·", m$nom, m$dosi), div)))
+  })
+  observeEvent(input$logout, removeNotification("avis_med"))
+
+  # ---- sanitari: evolució i simulació
+  output$s_evol <- plot_segur("Calen almenys 2 registres d'aquest pacient.", function() {
+    d <- daily_r(); validate(need(nrow(d) >= 2, "Calen almenys 2 registres d'aquest pacient."))
+    ggplot(d, aes(data, reportat)) + geom_line(colour = COL$brand, linewidth = 1) +
+      geom_point(colour = COL$brand) + ylim(0, 10) + labs(x = NULL, y = "Malestar reportat") + theme_ms(13)
+  })
+  temps_r <- reactive({
+    l <- q("SELECT lat, lon FROM profile WHERE user_id = ?", target())
+    if (nrow(l) == 0 || is.na(l$lat)) NULL else temps_7dies(l$lat, l$lon)
+  })
+  output$s_nota <- renderUI(p(class = "med-info-note",
+    "Estimació orientativa, no validada clínicament. ",
+    if (is.null(temps_r())) "Sense previsió del temps: s'usen valors fixos." else "Inclou la previsió del temps."))
+  output$s_sim <- plot_segur("No s'ha pogut fer la simulació.", function() {
+    req(input$s_son, input$s_estres)
+    uid <- target(); rv$tick; w <- temps_r()
+    if (is.null(w)) w <- data.frame(dif = rep(8, 7), hum = 50)
+    cal <- q("SELECT sens_calor FROM profile WHERE user_id = ?", uid)$sens_calor
+    sim <- function(son, est, act, cig, nom) do.call(rbind, lapply(seq_len(nrow(w)), function(i) {
+      f <- forecast_for(uid, make_x(son, est, act, cig, 0, NA_real_, 0, FALSE, w$dif[i], w$hum[i], 10, cal))
+      data.frame(dia = TODAY() + i, mu = f$mu, sd = f$sd, escenari = nom)
+    }))
+    d <- sim(input$s_son, input$s_estres, input$s_act %||% 30, input$s_cig %||% 0, "Escenari simulat")
+    h <- tail(daily_r(), 14)
+    if (nrow(h) > 0) d <- rbind(d, sim(mean(h$son), mean(h$estres), mean(h$activitat), mean(h$cigarretes), "Hàbits recents"))
+    ggplot(d, aes(dia, mu, colour = escenari, fill = escenari)) +
+      geom_ribbon(aes(ymin = pmax(mu - 1.28 * sd, 0), ymax = pmin(mu + 1.28 * sd, 10)), alpha = .12, colour = NA) +
+      geom_line(linewidth = 1.1) + ylim(0, 10) + scale_x_date(date_labels = "%d/%m") +
+      labs(x = NULL, y = "Malestar previst", colour = NULL, fill = NULL) + theme_ms(13)
+  })
+
   output$preus <- renderUI({
     rv$tick; req(rv$user)
     pais <- q("SELECT pais FROM profile WHERE user_id = ?", target())$pais
