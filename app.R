@@ -1559,7 +1559,7 @@ WHERE p.user_id = ?", rv$user$id)
     req(rv$user,input$son, input$estres)
     iv <- inf_vals(input$infeccions,input$sev_refredat, input$febre_temp,input$sev_infeccio)
     make_x(input$son,input$estres, input$activitat%||%30,input$cigarretes %||% 0,
-           ivrefredat,ivfebre, ivinfeccio,isTRUE(input$canvi_loc),
+           iv$refredat,iv$febre, iv$infeccio,isTRUE(input$canvi_loc),
            dif_avui(),input$hum_in %||% 50, input$pm_in %||% 10, sens_calor())
   })
   output$pred_box <- renderUI({
@@ -1611,7 +1611,7 @@ WHERE p.user_id = ?", rv$user$id)
           nova_localitat = EXCLUDED.nova_localitat, temp = EXCLUDED.temp, humitat = EXCLUDED.humitat, pm25 = EXCLUDED.pm25,
           pred = EXCLUDED.pred, reportat = EXCLUDED.reportat",
        uid, d, input$son,input$estres, input$activitat%||%30,input$cigarretes %||% 0,
-       as.integer(ivrefredat),ivfebre, as.integer(ivinfeccio),as.integer(isTRUE(input$canvi_loc)),
+       as.integer(iv$refredat),iv$febre, as.integer(iv$infeccio),as.integer(isTRUE(input$canvi_loc)),
        if (isTRUE(input$canvi_loc))trimws(input$nova_localitat) else NA_character_,
        input$temp_in%||%20,input$hum_in %||% 50, input$pm_in%||%10,pr,input$reportat)
     if (!existed) update_model(uid, x, input$reportat)       # no comptem dues vegades el mateix dia
@@ -1632,7 +1632,7 @@ WHERE p.user_id = ?", rv$user$id)
     iv <- if (isTRUE(input$cont_malalt))inf_vals(input$infeccions, input$sev_refredat,input$febre_temp, input$sev_infeccio)
     else list(refredat = 0, febre = NA_real_, infeccio = 0)
     make_x(input$son_d,input$estres_d, input$act_d%||%30,input$cig_d %||% 0,
-           ivrefredat,ivfebre, ivinfeccio,isTRUE(input$canvi_d),
+           iv$refredat,iv$febre, iv$infeccio,isTRUE(input$canvi_d),
            max((input$temp_d %||% 22) - (input$tmin_d %||% 15), 0),input$hum_d %||% 50, input$pm_d %||% 10, sens_calor())
   })
   fc <- reactive({ rv$tick;forecast_for(rv$user$id, x_tomorrow()) })
