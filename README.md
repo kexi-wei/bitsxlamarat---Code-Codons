@@ -12,4 +12,4 @@ El pacient també té una finestra on es mostren els comentaris del sanitari. El
 
 L'investigador, per altra part, podrà veure totes les dades dels pacients qui hagin acceptat compartir les dades amb motiu d'investigació, tanmateix, aquestes dades estan xifrades per a tenir en compte la privacitat de cada pacient.
 
-Biel
+Hector
